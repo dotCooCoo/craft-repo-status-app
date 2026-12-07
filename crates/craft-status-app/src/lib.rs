@@ -68,6 +68,17 @@ const EV_META: &str = "craft:meta";
 const EV_SETTINGS: &str = "craft:settings";
 /// Carries the People tab's view after each update.
 const EV_PEOPLE: &str = "craft:people";
+/// Held while a Settings save, Keep or Hide reads, writes and reloads the
+/// config file, so that two of them never write it at the same time.
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+
+/// Runs `write`, which reads, writes and reloads the config file, while no
+/// other such write runs ([`CONFIG_WRITE`]).
+fn write_config<T>(write: impl FnOnce() -> T) -> T {
+    let _held = CONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    write()
+}
+
 /// How often the poll thread wakes to check the clock, the config file and
 /// the tray tooltip. Wall-clock based, so a sleeping laptop polls on wake.
 const TICK: Duration = Duration::from_secs(15);
@@ -366,9 +377,11 @@ async fn save_settings(
     base: Config,
     keep_token: bool,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || save_and_apply(&app, config, &base, keep_token))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        write_config(|| save_and_apply(&app, config, &base, keep_token))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn save_and_apply(
@@ -918,13 +931,56 @@ fn store_main_ci(
     }
 }
 
+/// Reads Main CI again for `repos`, which a probe measured again without a
+/// fetch: a workflow that finished since the last fetch changes nothing the
+/// probe reads. `load` gives a repo's raw cache, `read` reads its workflow
+/// results into the raw cache's runs ([`read_main_ci`]), and `save` keeps the
+/// raw cache after a read that worked. Each read waits until at least
+/// [`OPTIONAL_FLOOR`] GraphQL points are left. A rate limit or a rejected
+/// token stops the reads and is returned, and a rejected token is marked.
+fn refresh_main_ci(
+    snap: &Mutex<Snapshot>,
+    repos: &[String],
+    now: DateTime<Utc>,
+    mut load: impl FnMut(&str) -> RawActivity,
+    mut read: impl FnMut(&str, &mut RawActivity) -> Result<Option<MainCi>, GhError>,
+    mut save: impl FnMut(&str, &RawActivity),
+) -> Option<GhError> {
+    for repo in repos {
+        if !optional_requests_allowed(snap.lock().unwrap().rate_limit_remaining) {
+            return None;
+        }
+        let mut raw = load(repo);
+        let branch_before = raw.default_branch.clone();
+        let result = read(repo, &mut raw);
+        if result.is_ok() {
+            save(repo, &raw);
+        }
+        let error = main_ci_poll_error(&result);
+        let mut snap = snap.lock().unwrap();
+        if let Some(entry) = snap.entry_mut(repo) {
+            let branch = raw.default_branch.as_deref();
+            store_main_ci(entry, Some(result), branch_before.as_deref(), branch, now);
+        }
+        if let Some(e) = error {
+            if let (GhError::Unauthorized, Some(t)) = (&e, snap.token.as_mut()) {
+                t.rejected = true;
+            }
+            return Some(e);
+        }
+    }
+    None
+}
+
 /// Probes the due repos that [`Snapshot::skip_candidates`] lists and that
 /// have no probe in `pending`, in one request, and measures again each one
 /// that has not changed since its last fetch (see [`restat_unchanged`]).
 /// Returns how many it measured again, and the probes of the others for
 /// their fetches to keep. Without a token, a raw cache or the probe's
-/// answer, it measures nothing again and the due repos are fetched. When
-/// GitHub rate-limits the probe, it returns that error.
+/// answer, it measures nothing again and the due repos are fetched. Then it
+/// reads Main CI again for the repos it measured again
+/// ([`refresh_main_ci`]). When GitHub rate-limits the probe or a Main CI
+/// read, or rejects the token on a Main CI read, it returns that error.
 fn skip_unchanged(
     app: &AppHandle,
     cfg: &Config,
@@ -985,18 +1041,32 @@ fn skip_unchanged(
         })
         .collect();
     drop(lease);
-    let (restated, left) = {
-        let mut snap = state.snapshot.lock().unwrap();
-        let (restated, left) = restat_unchanged(&mut snap, checks, probed_at);
-        if let (false, Some(cache)) = (restated.is_empty(), &state.cache) {
-            if let Err(e) = cache.save(&snap) {
+    let (restated, left) = restat_unchanged(&mut state.snapshot.lock().unwrap(), checks, probed_at);
+    // Main CI is read again on the same schedule as a fetch reads it.
+    let ci_lease = (!restated.is_empty()).then(|| shared.lease(LEASE_PATIENCE));
+    let ci_error = refresh_main_ci(
+        &state.snapshot,
+        &restated,
+        probed_at,
+        |repo| RawActivity::load(&dir, repo),
+        |repo, raw| read_main_ci(&gh, repo, raw, Utc::now()),
+        |repo, raw| {
+            if let Err(e) = raw.save(&dir, repo) {
+                eprintln!("{repo}: could not save raw cache: {e}");
+            }
+        },
+    );
+    drop(ci_lease);
+    if !restated.is_empty() {
+        if let Some(cache) = &state.cache {
+            if let Err(e) = cache.save(&state.snapshot.lock().unwrap()) {
                 eprintln!("could not save cache: {e}");
             }
         }
-        (restated, left)
-    };
-    if !restated.is_empty() {
         emit_snapshot(app);
+    }
+    if let Some(e) = ci_error {
+        return Err(e);
     }
     Ok((restated.len(), left))
 }
@@ -1315,8 +1385,7 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
             }
         }
         drop(snap);
-        // The fetch read when the repo's newest pull request was updated.
-        if fetched {
+        if people_fetch_after(fetched, restated) {
             state.people_work.submit(PeopleJob {
                 cfg: cfg.clone(),
                 fetch: true,
@@ -1335,6 +1404,15 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
         snap.next_refresh_at = next;
     }
     emit_snapshot(app);
+}
+
+/// Whether a step asks the People thread for changes: after a fetch that
+/// worked (`fetched`), which read when the repo's newest pull request was
+/// updated, and after a probe that measured `restated` repos again without a
+/// fetch, since a pull request's checks can finish without changing anything
+/// the probe reads.
+fn people_fetch_after(fetched: bool, restated: usize) -> bool {
+    fetched || restated > 0
 }
 
 /// Applies the wakes that arrived together to the poll thread's pacing.
@@ -3297,6 +3375,132 @@ mod tests {
             Some(0),
             "and so does a failed read"
         );
+    }
+
+    #[test]
+    fn repos_measured_again_without_a_fetch_read_main_ci_again() {
+        let now = "2026-10-18T04:20:00Z".parse::<DateTime<Utc>>().unwrap();
+        let ci = |id: u64| MainCi {
+            branch: "main".into(),
+            workflows: vec![MainWorkflow {
+                workflow_id: id,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let snapshot = |left: u64| {
+            let mut snap = Snapshot {
+                rate_limit_remaining: Some(left),
+                token: Some(TokenStatus::default()),
+                ..Default::default()
+            };
+            snap.sync_repos(&["o/a".to_string(), "o/b".to_string()]);
+            for e in &mut snap.repos {
+                e.main_ci = Some(ci(1));
+            }
+            Mutex::new(snap)
+        };
+        let repos = ["o/a".to_string(), "o/b".to_string()];
+        let load = |_: &str| RawActivity {
+            default_branch: Some("main".into()),
+            ..Default::default()
+        };
+        let ids = |snap: &Mutex<Snapshot>| -> Vec<Option<u64>> {
+            let snap = snap.lock().unwrap();
+            let id = |e: &RepoEntry| Some(e.main_ci.as_ref()?.workflows.first()?.workflow_id);
+            snap.repos.iter().map(id).collect()
+        };
+
+        let snap = snapshot(4000);
+        let mut saved = Vec::new();
+        let error = refresh_main_ci(
+            &snap,
+            &repos,
+            now,
+            load,
+            |_, _| Ok(Some(ci(2))),
+            |repo, _| saved.push(repo.to_string()),
+        );
+        assert!(error.is_none());
+        assert_eq!(
+            ids(&snap),
+            [Some(2), Some(2)],
+            "the new results replace the old"
+        );
+        assert_eq!(saved, repos, "the raw caches keep the runs' ETags");
+
+        let snap = snapshot(4000);
+        let mut reads = 0;
+        let error = refresh_main_ci(
+            &snap,
+            &repos,
+            now,
+            load,
+            |_, _| {
+                reads += 1;
+                Err(GhError::Unauthorized)
+            },
+            |_, _| panic!("a failed read is not saved"),
+        );
+        assert!(matches!(error, Some(GhError::Unauthorized)));
+        assert_eq!(reads, 1, "a rejected token stops the reads");
+        assert!(snap.lock().unwrap().token.as_ref().unwrap().rejected);
+        assert_eq!(
+            ids(&snap),
+            [Some(1), Some(1)],
+            "a failed read keeps the result"
+        );
+
+        let snap = snapshot(OPTIONAL_FLOOR - 1);
+        let error = refresh_main_ci(
+            &snap,
+            &repos,
+            now,
+            load,
+            |_, _| panic!("no read below the budget floor"),
+            |_, _| {},
+        );
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn a_probe_that_measured_repos_again_asks_the_people_thread_for_changes() {
+        assert!(people_fetch_after(true, 0));
+        assert!(people_fetch_after(false, 2));
+        assert!(!people_fetch_after(false, 0));
+    }
+
+    #[test]
+    fn one_config_write_waits_for_another() {
+        let (inside_tx, inside_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            write_config(|| {
+                inside_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        inside_rx.recv().unwrap();
+        assert!(
+            CONFIG_WRITE.try_lock().is_err(),
+            "a second write waits while the first runs"
+        );
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(CONFIG_WRITE.try_lock().is_ok());
+    }
+
+    #[test]
+    fn keep_and_hide_run_off_the_main_thread() {
+        // Tauri runs a command that is not `async` on the main thread.
+        fn runs_async<F, Fut>(_: F)
+        where
+            F: Fn(tauri::AppHandle, String) -> Fut,
+            Fut: std::future::Future<Output = Result<(), String>> + Send,
+        {
+        }
+        runs_async(added::keep_repo);
+        runs_async(added::hide_repo);
     }
 
     #[test]

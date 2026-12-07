@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 craft-core = { path = "../craft-core" }
 craft-github = { path = "../craft-github" }
+pr-core = { path = "../pr-core" }
 serde_json.workspace = true
 chrono.workspace = true

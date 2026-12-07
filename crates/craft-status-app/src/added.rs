@@ -20,8 +20,8 @@ use craft_github::{resolve_token, Error as GhError, GitHub, OpenPrs};
 use tauri::{AppHandle, Manager};
 
 use super::{
-    clock, emit_snapshot, rate_limit_end, reload_config_if_changed, AppState, Pacing, BACKOFF_MAX,
-    BACKOFF_MIN, LEASE_PATIENCE, OPTIONAL_FLOOR, REPO_GAP, REPO_RETRY,
+    clock, emit_snapshot, rate_limit_end, reload_config_if_changed, write_config, AppState, Pacing,
+    BACKOFF_MAX, BACKOFF_MIN, LEASE_PATIENCE, OPTIONAL_FLOOR, REPO_GAP, REPO_RETRY,
 };
 
 /// Rounds in a row that find no open pull request in an added repo before
@@ -73,15 +73,24 @@ impl SearchError {
 
 /// Keep: writes an added row's repo into the config's `repos`.
 #[tauri::command]
-pub fn keep_repo(app: AppHandle, repo: String) -> Result<(), String> {
-    write_list(&app, RepoList::Watched, &repo)
+pub async fn keep_repo(app: AppHandle, repo: String) -> Result<(), String> {
+    off_main_thread(app, RepoList::Watched, repo).await
 }
 
 /// Hide: writes an added row's repo into the config's `hidden_auto_repos`,
 /// so it isn't added again.
 #[tauri::command]
-pub fn hide_repo(app: AppHandle, repo: String) -> Result<(), String> {
-    write_list(&app, RepoList::Hidden, &repo)
+pub async fn hide_repo(app: AppHandle, repo: String) -> Result<(), String> {
+    off_main_thread(app, RepoList::Hidden, repo).await
+}
+
+/// Runs [`write_list`] off the main thread, as `save_settings` does: the
+/// reload after the write waits for the poll thread's reload, which can wait
+/// for the main thread. It waits for any other write of the config file.
+async fn off_main_thread(app: AppHandle, list: RepoList, repo: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_config(|| write_list(&app, list, &repo)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn write_list(app: &AppHandle, list: RepoList, repo: &str) -> Result<(), String> {

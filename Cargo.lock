@@ -465,6 +465,7 @@ dependencies = [
  "chrono",
  "craft-core",
  "craft-github",
+ "pr-core",
  "serde_json",
 ]
 

@@ -142,7 +142,8 @@ struct Data {
     cfg: Config,
     snap: Snapshot,
     found_snapshot: bool,
-    /// Each configured repo's records; empty unless asked for.
+    /// The records of each configured repo that `[pr_review]` leaves
+    /// watched (`pr_core::Config::watched`); empty unless asked for.
     caches: Vec<(String, PrCache)>,
     /// The People view; `None` without records.
     view: Option<PeopleView>,
@@ -154,9 +155,9 @@ impl Data {
     /// Reads the config and the snapshot, and with `people` the records,
     /// the kept roster and the kept login.
     fn load(src: &Sources, now: Time, people: bool, login: bool) -> Result<Data, String> {
-        let mut cfg = match &src.config {
+        let (mut cfg, review) = match &src.config {
             Some(path) if path.exists() => read_config(path)?,
-            _ => Config::default(),
+            _ => (Config::default(), pr_core::Config::default()),
         };
         let kept_viewer = login.then(|| viewer::load(&src.dir)).flatten();
         let token_fingerprint = if kept_viewer.is_some() && cfg.people.my_login().is_none() {
@@ -186,11 +187,15 @@ impl Data {
             return Ok(data);
         }
         let dir = &src.dir;
-        let mut caches: Vec<(String, PrCache)> = data
-            .cfg
-            .repos
-            .iter()
-            .map(|r| (r.clone(), PrCache::load(dir, r)))
+        // The records of the repos the app reviews, as its People tab reads
+        // them; the status tools keep every configured repo.
+        let mut caches: Vec<(String, PrCache)> = review
+            .watched(&data.cfg.repos)
+            .into_iter()
+            .map(|r| {
+                let cache = PrCache::load(dir, &r);
+                (r, cache)
+            })
             .collect();
         data.viewer = kept_viewer.filter(|kept| {
             token_fingerprint.is_some() && kept.token_fingerprint == token_fingerprint
@@ -299,24 +304,27 @@ impl Data {
     }
 }
 
-/// The config at `path`. For a file that does not parse, the error gives
-/// the path and the line number, without the parser's message.
-fn read_config(path: &Path) -> Result<Config, String> {
+/// The config at `path`, with its `[pr_review]` section. For a file that
+/// does not parse, the error gives the path and the line number, without the
+/// parser's message.
+fn read_config(path: &Path) -> Result<(Config, pr_core::Config), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    Config::parse(&text).map_err(|e| {
-        let line = match &e {
-            craft_core::Error::Toml(t) => t
-                .span()
-                .and_then(|s| text.get(..s.start))
-                .map(|before| before.matches('\n').count() + 1),
-            _ => None,
-        };
-        match line {
-            Some(n) => format!("{} is not valid TOML at line {n}", path.display()),
-            None => format!("{} is not a valid config", path.display()),
-        }
-    })
+    Config::parse(&text)
+        .and_then(|cfg| Ok((cfg, pr_core::Config::parse(&text)?)))
+        .map_err(|e| {
+            let line = match &e {
+                craft_core::Error::Toml(t) => t
+                    .span()
+                    .and_then(|s| text.get(..s.start))
+                    .map(|before| before.matches('\n').count() + 1),
+                _ => None,
+            };
+            match line {
+                Some(n) => format!("{} is not valid TOML at line {n}", path.display()),
+                None => format!("{} is not a valid config", path.display()),
+            }
+        })
 }
 
 /// Fails on an argument the tool does not take.

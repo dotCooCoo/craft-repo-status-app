@@ -266,6 +266,7 @@ mod tests {
         let mut text = String::from(
             "repos = [\"example-org/alpha\", \"https://github.com/example-org/beta\"]\n\
              github_token = \"not-a-real-token\"\n\
+             [pr_review]\nfirst_party_owners = [\"example-org\"]\n\
              [people]\nmaintainers = [\"maint-one\"]\n",
         );
         if let Some(l) = my_login {
@@ -643,7 +644,8 @@ mod tests {
         let config = src.config.clone().unwrap();
         std::fs::write(
             &config,
-            "repos = [\"Example-Org/Alpha\", \"example-org/beta\"]\n",
+            "repos = [\"Example-Org/Alpha\", \"example-org/beta\"]\n\
+             [pr_review]\nfirst_party_owners = [\"example-org\"]\n",
         )
         .unwrap();
         std::fs::remove_file(PrCache::path(&src.dir, "example-org/alpha")).unwrap();
@@ -718,6 +720,35 @@ mod tests {
         assert_eq!(a["needs_me"], 2);
         let needs = call(&s, "my_prs", json!({"needs_me_only": true}));
         assert_eq!(needs["count"], 2);
+        cleanup(&src);
+    }
+
+    #[test]
+    fn records_of_repos_the_review_config_drops_are_left_out() {
+        let src = fixture("excluded", Some("ann-example"));
+        let config = src.config.clone().unwrap();
+        let text = std::fs::read_to_string(&config).unwrap().replace(
+            "[pr_review]\n",
+            "[pr_review]\nexclude_repos = [\"example-org/beta\"]\n",
+        );
+        std::fs::write(&config, text).unwrap();
+        let s = server(&src);
+        let mine = call(&s, "my_prs", json!({}));
+        let numbers: Vec<u64> = mine["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [1, 2], "beta's #7 is left out");
+        let beta = call(&s, "people", json!({"repo": "example-org/beta"}));
+        assert_eq!(beta["rows"], json!([]));
+        let repos = call(&s, "repos", json!({}));
+        assert_eq!(
+            repos["repos"].as_array().unwrap().len(),
+            2,
+            "status keeps beta"
+        );
         cleanup(&src);
     }
 
