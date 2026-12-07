@@ -1818,8 +1818,7 @@ fn read_scoped_people(app: &AppHandle, requested: &[String]) -> Option<ScopedPeo
         .iter()
         .map(|r| (r.clone(), PrCache::load(dir, r)))
         .collect();
-    let (mut view, people, rankings) =
-        build_people(app, &mut caches, &cfg, &roster.rows, dir, now);
+    let (mut view, people, rankings) = build_people(app, &mut caches, &cfg, &roster.rows, dir, now);
     view.viewer = source.viewer.clone();
     let you = track_viewer(&cfg, source.viewer.as_deref());
     view.track = track::for_config(&caches, &cfg.people, &people, you.as_deref(), now);

@@ -49,8 +49,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use craft_core::parity::{Input, GAPS, PARITY_DOC, README, ROADMAP};
 use craft_core::{
     rank_issues, summarize_releases, Activity, Asset, BuildLag, IssueInput, LagBasis, Lease,
-    LedgerPr, Parity, PrLedger, Release, RepoStats, SharedCache, ALL_TIME, SINCE_RELEASE,
-    WINDOWS,
+    LedgerPr, Parity, PrLedger, Release, RepoStats, SharedCache, ALL_TIME, SINCE_RELEASE, WINDOWS,
 };
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
