@@ -5,6 +5,7 @@
 import {
   ALL_TIME, COLUMNS, RECENT, WINDOWS, MANUAL, windowById, value, orderedEntries, nextSort, dropIndex,
   freshness, ago, formatRatio, totals, tokenStatus, isRefreshing, isThirdParty, formatNum, displayValue, changedCells,
+  mainCiFailing, mainCiText, mainCiTip, mainCiUrl,
   REPO_KINDS, isRepoHidden, toggleKind, manualOrder, reorderVisible,
   SETTING_FIELDS, getSetting, withSetting, normalizeRepo, repoProblem, settingsProblems, relaunchChanges, tokenSourceNote,
 } from './model.ts';
@@ -142,6 +143,13 @@ export function start(api: Api, prRoute?: Route): () => void {
       return el('span', { class: 'repo', title: repoTip(entry) }, el('span', { class: 'dot' }), appIcon(entry), link(text, gh(entry.repo)), thirdPartyTag(entry.repo));
     }
     if (col.key === 'category') return el('span', { class: v ? 'category' : 'muted' }, text);
+    if (col.key === 'main_ci' && !entry.inaccessible) {
+      const ci = entry.main_ci;
+      const failing = mainCiFailing(ci);
+      const title = mainCiTip(ci, localTime, entry.main_ci_error);
+      if (failing === null) return el('span', { class: 'muted', title }, text);
+      return el('span', { class: failing ? 'ci-fail' : 'ci-ok', title }, link(text, mainCiUrl(entry.repo, ci)));
+    }
     if (!entry.stats) return entry.inaccessible ? document.createTextNode(text) : el('span', { class: 'muted' }, text);
     return statsCell(entry, entry.stats, col, v, text, now);
   }
