@@ -7,7 +7,7 @@ import {
   ALL_TIME, COLUMNS, RECENT, WINDOWS, MANUAL, windowById, value, orderedEntries, nextSort, dropIndex,
   freshness, ago, formatRatio, totals, tokenStatus, isRefreshing, isThirdParty, formatNum, displayValue, changedCells,
   mainCiFailing, mainCiText, mainCiTip, mainCiUrl,
-  REPO_KINDS, isRepoHidden, toggleKind, manualOrder, reorderVisible,
+  REPO_KINDS, isRepoHidden, toggleKind, manualOrder, reorderVisible, checkedAfterFetch, isStale,
   SETTING_FIELDS, getSetting, withSetting, normalizeRepo, repoProblem, settingsProblems, relaunchChanges, tokenSourceNote,
 } from './model.ts';
 import type { Column, Config, Meta, ParityField, RepoEntry, RepoStats, SettingField, Settings, Snapshot, Sort, Value } from './model.ts';
@@ -253,7 +253,10 @@ export function start(api: Api, prRoute?: Route): () => void {
     const age = box.firstElementChild as HTMLElement;
     const text = displayValue(entry, 'fetched', state.window, now);
     if (age.textContent !== text) age.textContent = text;
-    age.title = entry.fetched_at ? `Fetched ${localTime(entry.fetched_at)}` : 'Not fetched yet';
+    const checked = checkedAfterFetch(entry);
+    age.title = entry.fetched_at
+      ? [`Fetched ${localTime(entry.fetched_at)}`, checked && `Checked ${localTime(checked)}; nothing had changed since the fetch`].filter(Boolean).join('\n')
+      : 'Not fetched yet';
     age.classList.toggle('muted', !entry.fetched_at);
     const button = box.lastElementChild as HTMLButtonElement;
     const busy = state.snap ? isRefreshing(state.snap, entry.repo) : false;
@@ -360,7 +363,7 @@ export function start(api: Api, prRoute?: Route): () => void {
   }
 
   function updateRow(tr: HTMLTableRowElement, entry: RepoEntry, snap: Snapshot, now: number): void {
-    const stale = !entry.fetched_at || now - Date.parse(entry.fetched_at) > snap.stale_after_secs * 1000;
+    const stale = isStale(entry, snap.stale_after_secs, now);
     tr.className = classes(stale && 'stale', entry.error && 'error', snap.fetching === entry.repo && 'fetching');
     COLUMNS.forEach((c, i) => {
       if (c.key === 'fetched') updateFetched(tr.cells[i]!, entry, now);
