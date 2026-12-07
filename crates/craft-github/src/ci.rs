@@ -388,10 +388,16 @@ fn encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::stub;
     use serde_json::json;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
+
+    /// A client of [`crate::tests::stub`]'s server, which answers with
+    /// `responses` and sends back each request it read.
+    fn stub(responses: Vec<String>) -> (GitHub, Receiver<String>) {
+        let (api, requests) = crate::tests::stub(responses);
+        (GitHub::with_api("t", api).unwrap(), requests)
+    }
 
     const NOT_MODIFIED: &str =
         "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
