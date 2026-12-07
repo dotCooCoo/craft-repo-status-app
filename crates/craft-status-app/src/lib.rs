@@ -41,7 +41,7 @@ use craft_core::{
 use craft_github::gate::PollSession;
 use craft_github::prs::{download_roster, PrEvent, PrInput, Seen, RUN_REQUESTS};
 use craft_github::{
-    can_skip, resolve_token, restat, Error as GhError, Gate, GitHub, Probe, RawActivity,
+    can_skip, resolve_token, restat, Budget, Error as GhError, Gate, GitHub, Probe, RawActivity,
 };
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -489,6 +489,7 @@ fn reload_config_if_changed(app: &AppHandle, force: bool) {
                 snap.sync_repos(&cfg.repos);
                 snap.poll_secs = cfg.poll_secs();
                 snap.stale_after_secs = cfg.stale_secs();
+                snap.parity_warn_days = cfg.parity_review_warn_days;
                 if snap
                     .error
                     .as_deref()
@@ -542,14 +543,15 @@ enum ParityStep {
 }
 
 /// The [`ParityStep`] for a repo whose parity documents are `files` (blob
-/// ids by path), holding `held`, after a fetch that left `left` GraphQL
-/// points.
+/// ids by path) at commit `head`, holding `held`, after a fetch that left
+/// `left` GraphQL points.
 fn parity_step(
     files: &std::collections::BTreeMap<String, String>,
+    head: Option<&str>,
     held: Option<&craft_core::Parity>,
     left: Option<u64>,
 ) -> ParityStep {
-    if held.is_some_and(|p| p.is_current(files)) {
+    if held.is_some_and(|p| p.is_current(files, head)) {
         ParityStep::Keep
     } else if files.is_empty() || left.is_none_or(|r| r >= OPTIONAL_FLOOR) {
         ParityStep::Read
@@ -558,12 +560,25 @@ fn parity_step(
     }
 }
 
+/// A fetch's parity request, when it made one: the numbers and the points
+/// its requests left.
+type ParityFetch = Option<Result<(craft_core::Parity, Budget), GhError>>;
+
 /// The retry time (as in `RateLimited`) when GitHub rate-limited a fetch's
 /// parity request.
-fn parity_rate_limit(parity: &Option<Result<craft_core::Parity, GhError>>) -> Option<String> {
+fn parity_rate_limit(parity: &ParityFetch) -> Option<String> {
     match parity {
         Some(Err(GhError::RateLimited(until))) => Some(until.clone()),
         _ => None,
+    }
+}
+
+/// The GraphQL points left after a fetch that left `fetched` points and
+/// its parity request: the parity request's count when it reported one.
+fn points_left(fetched: Option<u64>, parity: &ParityFetch) -> Option<u64> {
+    match parity {
+        Some(Ok((_, budget))) => budget.graphql_remaining.or(fetched),
+        _ => fetched,
     }
 }
 
@@ -650,10 +665,20 @@ fn fetch_into_snapshot(
             let step = {
                 let snap = state.snapshot.lock().unwrap();
                 let held = snap.entry(repo).and_then(|e| e.parity.as_ref());
-                parity_step(&stats.parity_oids, held, budget.graphql_remaining)
+                let head = stats.head_oid.as_deref();
+                parity_step(&stats.parity_oids, head, held, budget.graphql_remaining)
             };
-            (step == ParityStep::Read)
-                .then(|| gh.parity(repo, stats.head_oid.as_deref(), &stats.parity_oids))
+            // The parity requests write their points counts to the shared
+            // budget while the lease is held.
+            (step == ParityStep::Read).then(|| {
+                gh.parity(
+                    repo,
+                    stats.head_oid.as_deref(),
+                    &stats.parity_oids,
+                    shared,
+                    now,
+                )
+            })
         }
         Err(_) => None,
     };
@@ -693,12 +718,13 @@ fn fetch_into_snapshot(
                 entry.checked_at = None;
                 entry.error = None;
                 entry.inaccessible = false;
+                let left = points_left(budget.graphql_remaining, &parity);
                 match parity {
-                    Some(Ok(p)) => entry.parity = Some(p),
+                    Some(Ok((p, _))) => entry.parity = Some(p),
                     Some(Err(e)) => eprintln!("{repo}: parity: {e}"),
                     None => {}
                 }
-                Ok(budget.graphql_remaining)
+                Ok(left)
             }
             Err(GhError::NotFound) => {
                 entry.stats = None;
@@ -1073,6 +1099,7 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
     let paused = {
         let mut snap = state.snapshot.lock().unwrap();
         snap.sync_repos(&cfg.repos);
+        snap.parity_warn_days = cfg.parity_review_warn_days;
         snap.poll_secs = cfg.poll_secs();
         snap.stale_after_secs = cfg.stale_secs();
         pacing
@@ -2090,6 +2117,7 @@ pub fn run() {
     snapshot.sync_repos(&config.repos);
     snapshot.poll_secs = config.poll_secs();
     snapshot.stale_after_secs = config.stale_secs();
+    snapshot.parity_warn_days = config.parity_review_warn_days;
     let (pr_review, pr_threads) = pr::init(&config, &snapshot);
 
     let (tx, rx) = mpsc::channel();
@@ -3085,26 +3113,41 @@ mod tests {
         ]);
         let plenty = Some(OPTIONAL_FLOOR);
         let low = Some(OPTIONAL_FLOOR - 1);
-        assert_eq!(parity_step(&docs, Some(&held), plenty), ParityStep::Keep);
-        assert_eq!(parity_step(&docs, Some(&held), low), ParityStep::Keep);
+        let head = Some("h1");
+        let step = |files, held, left| parity_step(files, head, held, left);
+        assert_eq!(step(&docs, Some(&held), plenty), ParityStep::Keep);
+        assert_eq!(step(&docs, Some(&held), low), ParityStep::Keep);
         let changed = files(&[(ROADMAP, "a2"), (PARITY_DOC, "b1")]);
-        assert_eq!(parity_step(&changed, Some(&held), plenty), ParityStep::Read);
+        assert_eq!(step(&changed, Some(&held), plenty), ParityStep::Read);
         assert_eq!(
-            parity_step(&changed, Some(&held), None),
+            step(&changed, Some(&held), None),
             ParityStep::Read,
             "GitHub sent no count"
         );
-        assert_eq!(parity_step(&changed, Some(&held), low), ParityStep::Wait);
-        assert_eq!(parity_step(&docs, None, plenty), ParityStep::Read);
-        assert_eq!(parity_step(&docs, None, Some(0)), ParityStep::Wait);
+        assert_eq!(step(&changed, Some(&held), low), ParityStep::Wait);
+        assert_eq!(step(&docs, None, plenty), ParityStep::Read);
+        assert_eq!(step(&docs, None, Some(0)), ParityStep::Wait);
         // Without documents there is nothing to download, whatever the budget.
         let none = BTreeMap::new();
-        assert_eq!(parity_step(&none, None, Some(0)), ParityStep::Read);
+        assert_eq!(step(&none, None, Some(0)), ParityStep::Read);
+        let empty = read(&[]);
+        assert_eq!(step(&none, Some(&empty), Some(0)), ParityStep::Keep);
+        assert_eq!(step(&none, Some(&held), Some(0)), ParityStep::Read);
+        // A report whose breadth row links to a document outside `docs` is
+        // read again at a new commit.
+        let mut linked = read(&[Input {
+            path: ROADMAP,
+            oid: "a1",
+            text: "## Headline numbers\n| | Value | Kind |\n|---|---|---|\n\
+                   | Feature breadth | 50% | [menus](docs/menus.md) |\n",
+        }]);
+        linked.commit = head.map(str::to_string);
+        let roadmap = files(&[(ROADMAP, "a1")]);
+        assert_eq!(step(&roadmap, Some(&linked), plenty), ParityStep::Keep);
         assert_eq!(
-            parity_step(&none, Some(&read(&[])), Some(0)),
-            ParityStep::Keep
+            parity_step(&roadmap, Some("h2"), Some(&linked), plenty),
+            ParityStep::Read
         );
-        assert_eq!(parity_step(&none, Some(&held), Some(0)), ParityStep::Read);
     }
 
     #[test]
@@ -3116,7 +3159,10 @@ mod tests {
         );
         assert_eq!(parity_rate_limit(&Some(Err(GhError::NotFound))), None);
         assert_eq!(
-            parity_rate_limit(&Some(Ok(craft_core::Parity::default()))),
+            parity_rate_limit(&Some(Ok((
+                craft_core::Parity::default(),
+                Budget::default()
+            )))),
             None
         );
         assert_eq!(parity_rate_limit(&None), None);
@@ -3141,5 +3187,29 @@ mod tests {
             with_parity_limit(Err(GhError::Http(502, "bad gateway".into())), None),
             Err(GhError::Http(502, _))
         ));
+    }
+
+    #[test]
+    fn the_parity_request_leaves_the_points_count() {
+        let read = |left| {
+            Some(Ok((
+                craft_core::Parity::default(),
+                Budget {
+                    graphql_remaining: left,
+                    graphql_reset_at: None,
+                },
+            )))
+        };
+        assert_eq!(points_left(Some(4_000), &read(Some(3_990))), Some(3_990));
+        assert_eq!(
+            points_left(Some(4_000), &read(None)),
+            Some(4_000),
+            "a parity read without a request leaves the fetch's count"
+        );
+        assert_eq!(points_left(Some(4_000), &None), Some(4_000));
+        assert_eq!(
+            points_left(Some(4_000), &Some(Err(GhError::NotFound))),
+            Some(4_000)
+        );
     }
 }

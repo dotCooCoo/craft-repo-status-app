@@ -259,6 +259,7 @@ fn fetch_stats(
     let mut snap = Snapshot {
         poll_secs: cfg.poll_secs(),
         stale_after_secs: cfg.stale_secs(),
+        parity_warn_days: cfg.parity_review_warn_days,
         ..Default::default()
     };
     println!(
@@ -340,12 +341,15 @@ fn fetch_entry(
                 }
             }
             if parity {
-                match gh.parity(repo, s.head_oid.as_deref(), &s.parity_oids) {
-                    Ok(p) => {
+                match gh.parity(repo, s.head_oid.as_deref(), &s.parity_oids, shared, now) {
+                    Ok((p, left)) => {
                         println!("    breadth  {}", figure(&p.breadth));
                         println!("    ready    {}", figure(&p.ready));
                         println!("    reviewed {}", p.last_reviewed.as_deref().unwrap_or("-"));
                         entry.parity = Some(p);
+                        if left.graphql_remaining.is_some() {
+                            snap.rate_limit_remaining = left.graphql_remaining;
+                        }
                     }
                     Err(e) => eprintln!("{repo}: parity: {e}"),
                 }

@@ -32,6 +32,7 @@ CodeRabbit's findings and Claude's summaries. Everything runs locally: no server
 | --- | --- | --- | --- |
 | **Downloads** | `⌘1` | Download counts and rates, builds, issues and activity for every repo | shown, tagged `3P` |
 | **PRs** | `⌘2` | Reviewing open PRs, and the issues most worth fixing | issues only, tagged `3P` |
+| **Parity** | `⌘3` | Each app's parity with its target app, and every open gap | shown, when they are apps |
 | **People** | `⌘4` | Open pull requests by work state, and rankings of the people behind them | shown |
 | **My PRs** | `⌘5` | Your open pull requests and what blocks each | the watched repos |
 
@@ -86,6 +87,29 @@ sort by a column again.
   repo without the file, the table or the row shows `—`, and hovering it says
   which is missing. A row whose value has no percentage shows `—` with an
   amber dot.
+- **The Parity tab** (`⌘3`) shows each app's parity with its target app, read
+  from the same two documents plus `docs/gaps.md`, the machine checklists
+  (`docs/parity-checklist.md`, `docs/scorecard.md`, `parity/*.toml` and the
+  documents the Feature breadth rows link to) and every `docs/*-parity.md`.
+  The **Apps** view leaves out library, assets, CI and tooling repos, and
+  repos that have neither `ROADMAP.md` nor `docs/target-app-parity.md`. Its
+  count and its means do not include them, and neither do All gaps and the
+  tab's badge.
+  It has a row per app: its stage; Ready, for the full target,
+  mainstream users or essentials (picked in the header), with its range and a
+  tick at Breadth; the hours to beta and to full parity; the dimension that
+  loses the most weighted points; the open gaps that block beta, with their
+  hours; a cell per dimension; a strip of feature areas; the checklist
+  progress; the age of the oldest Last reviewed date, amber after
+  `parity_review_warn_days` (default 14); and how long ago a parity document
+  last changed. Click a row, or press `Enter`, to open a pane with every
+  dimension, area, ranked gap, checklist and parser note. `↑` and `↓` move
+  between apps, and `Esc` closes the pane. **All gaps** lists every app's open
+  gaps, alpha blockers first, then beta blockers by rank, with filters for the
+  app, kind, beta blockers, closed gaps, hours and text, and the gaps and hours
+  per kind. The headline numbers, dimension cells, gaps, checklist rows and
+  parser notes link to the line they were read from, on GitHub at the commit
+  read. The tab's badge counts the open gaps that block alpha or beta.
 - **Builds** are GitHub releases. Drafts are ignored. Prereleases count, and
   they carry a `PRE` tag.
 - **Unreleased** counts the commits that have landed on `main` since the latest
@@ -485,12 +509,18 @@ above the 150 where the Downloads tab's polling pauses itself.
 - Each repo's icon is `assets/app-icon/hicolor/64x64/apps/*.png` on its default
   branch. It is downloaded once and again only when the file changes; it's
   kept in the cache. Repos without one (libraries) get a lettered tile.
-- Each repo fetch also reads the blob ids of the repo's `ROADMAP.md` and
-  `docs/target-app-parity.md`. The app downloads their text, in one more
-  GraphQL request, only when one of them has changed since the Parity columns
-  were read, and keeps the numbers in the cache. While fewer than 1,500
-  points remain, it waits, and the Parity columns keep their previous
-  numbers.
+- Each repo fetch also reads the blob ids of the repo's parity documents:
+  `ROADMAP.md`, `docs/target-app-parity.md`, `docs/gaps.md`,
+  `docs/parity-checklist.md`, `docs/scorecard.md`, every `docs/*-parity.md`
+  and `parity/*.toml`, and `README.md` when there is no `ROADMAP.md`. The app
+  downloads their text, in one more GraphQL request, only when one of them has
+  changed since the parity numbers were read, and keeps the numbers in the
+  cache. One more request reads the last commit to each document, and
+  another reads the documents the Feature breadth rows link to that are not
+  in that list. A repo whose Feature breadth rows link to such a document is
+  read again after each new commit to its default branch. While fewer than
+  1,500 points remain, it waits, and the Parity columns and tab keep their
+  previous numbers.
 - If fewer than 150 points remain, fetching pauses for 30 minutes. If GitHub
   rate-limits the app, it pauses for 5 minutes, or until GitHub's retry time
   if that is later, doubling up to an hour while the limit persists. A repo
@@ -566,7 +596,8 @@ The app behaves like the Todo app:
   Space. It remembers its position and size in `~/.craft_status_state.toml`.
 - `Esc` closes the Settings view when it is open; otherwise it hides the
   window (on the PRs tab, once it's back at the top).
-- `⌘1` opens Downloads, `⌘2` opens PRs, `⌘4` opens People, and `⌘5` opens My PRs.
+- `⌘1` opens Downloads, `⌘2` opens PRs, `⌘3` opens Parity, `⌘4` opens People, and `⌘5`
+  opens My PRs.
 - In the People tab, `⌘F` moves to the search box. There `Esc` clears the
   search when there is one, then leaves the search box, and then hides the
   window.
