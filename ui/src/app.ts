@@ -359,6 +359,23 @@ function refreshIcon(): SVGSVGElement {
   return svg;
 }
 
+const FOCUSABLE = 'a[href], button, [tabindex="0"]';
+
+/** Names a focusable element across rebuilds: its row, its column and its place in the cell. */
+function focusKey(n: Element): string {
+  const cell = n.closest('td');
+  const row = n.closest('tr');
+  if (!cell || !row) return '';
+  return `${row.dataset.repo} ${cell.cellIndex} ${[...cell.querySelectorAll(FOCUSABLE)].indexOf(n)}`;
+}
+
+/** Whether any of `n` shows inside the scrolling `main` that holds it. */
+function inView(n: Element): boolean {
+  const box = n.closest('main')?.getBoundingClientRect();
+  const r = n.getBoundingClientRect();
+  return !!box && r.bottom > box.top && r.top < box.bottom && r.right > box.left && r.left < box.right;
+}
+
 /**
  * Starts the UI in the current document. Call once; returns a function that stops
  * its clocks. `prRoute` opens the PR tab at that view.
@@ -417,12 +434,21 @@ export function start(api: Api, prRoute?: Route): () => void {
   }
 
   function openUrl(url: string, ev?: Event): void {
+    ev?.preventDefault();
     ev?.stopPropagation();
     api.invoke('open_url', { url }).catch((e: unknown) => console.warn(e));
   }
 
-  const link = (text: string, url: string, cls = ''): HTMLElement =>
-    el('span', { class: `link ${cls}`, dataset: { url }, onclick: (e: Event) => openUrl(url, e) }, text);
+  // A real anchor, so Tab reaches it and Enter opens it; the host opens the URL and the webview stays put.
+  // A middle click opens it through the host too. A right click shows no webview menu, so its Open Link
+  // item cannot load the page in the app window. `label` names a link whose text is only a number.
+  const link = (text: string, url: string, cls = '', label?: string): HTMLElement =>
+    el('a', {
+      class: `link ${cls}`, href: url, draggable: 'false', 'aria-label': label, dataset: { url },
+      onclick: (e: Event) => openUrl(url, e),
+      onauxclick: (e: Event) => ((e as MouseEvent).button === 1 ? openUrl(url, e) : e.preventDefault()),
+      oncontextmenu: (e: Event) => e.preventDefault(),
+    }, text);
 
   /** The marker of a row the poller added, with Keep and Hide, which write the config file. */
   function addedControls(entry: RepoEntry): HTMLElement {
@@ -487,8 +513,8 @@ export function start(api: Api, prRoute?: Route): () => void {
         if (v === null) return el('span', { class: 'muted', title: 'Only known for All time: choose it in the dropdown above' }, text);
         return document.createTextNode(text);
       case 'critical_issues': return el('span', { class: v ? 'crit' : 'zero' }, text);
-      case 'open_prs': return link(text, gh(entry.repo, '/pulls'));
-      case 'open_issues': return link(text, gh(entry.repo, '/issues'));
+      case 'open_prs': return link(text, gh(entry.repo, '/pulls'), '', `${text} open pull requests in ${entry.repo}`);
+      case 'open_issues': return link(text, gh(entry.repo, '/issues'), '', `${text} open issues in ${entry.repo}`);
       case 'recent_commits': case 'recent_prs': case 'recent_merged': case 'recent_issues': case 'recent_people':
         return recentCell(s, v, text, now);
       case 'commits_since_build': return sinceBuildCell(entry.repo, s, v, text);
@@ -533,7 +559,7 @@ export function start(api: Api, prRoute?: Route): () => void {
     }[lag.basis];
     const from = lag.basis === 'by_date' ? lag.from_sha : s.latest_build;
     if (!from) return el('span', { title: tip }, text);
-    return el('span', { title: tip }, link(text, gh(repo, `/compare/${encodeURIComponent(from)}...HEAD`), v ? '' : 'zero'));
+    return el('span', { title: tip }, link(text, gh(repo, `/compare/${encodeURIComponent(from)}...HEAD`), v ? '' : 'zero', tip));
   }
 
   /** The latest release cell: the tag is a link, and a pre-release adds a PRE badge after it, matching `text`. */
@@ -734,6 +760,8 @@ export function start(api: Api, prRoute?: Route): () => void {
   function renderTable(snap: Snapshot, reason: Reason): void {
     renderHead();
     const tbody = $('tbody');
+    // A cell drawn again, or a row moved, loses the keyboard focus.
+    const restoreFocus = holdFocus(tbody);
     const shown = shownRepos(snap);
     const entries = orderedEntries(shown, state.sort, state.order, state.window);
     const now = Date.now();
@@ -759,6 +787,7 @@ export function start(api: Api, prRoute?: Route): () => void {
       placeRows(tbody, want);
       pendingOrder = false;
     }
+    restoreFocus();
     const t = totals(shown, state.window);
     const foot = footRow ??= el('tr', {}, COLUMNS.map((c, i) => el('td', {
       class: groupStart(i),
@@ -768,6 +797,24 @@ export function start(api: Api, prRoute?: Route): () => void {
     COLUMNS.forEach((c, i) => {
       foot.cells[i]!.textContent = footText(c, i, shown, t, state.window);
     });
+  }
+
+  /** Notes the focused element in `list`. The returned function, called after `list` is rebuilt,
+   * focuses the same element again, or the one now at its position, or the last one, or the
+   * refresh button when `list` has none left. When the focused element was in view, the new one
+   * is scrolled into view as far as needed; otherwise the scroll position stays. */
+  function holdFocus(list: HTMLElement): () => void {
+    const active = document.activeElement;
+    if (!active || !list.contains(active)) return () => {};
+    const index = [...list.querySelectorAll(FOCUSABLE)].indexOf(active);
+    const key = focusKey(active);
+    const shown = inView(active);
+    return () => {
+      const after = [...list.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      const next = after.find((n) => focusKey(n) === key) ?? after[Math.min(index, after.length - 1)] ?? $('refresh');
+      next.focus({ preventScroll: true });
+      if (shown) next.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    };
   }
 
   // ───────────────────────────── row dragging ─────────────────────────────
