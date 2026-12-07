@@ -84,7 +84,7 @@ pub fn list() -> Vec<Value> {
         tool(
             "repos",
             "Repos",
-            "Each configured repo's row as the Repos table shows it, with the age of its data, most urgent first.",
+            "Each repo's row as the Repos table shows it, with the age of its data, most urgent first.",
             json!({"window": window_schema(REPOS_WINDOW)}),
             &[],
         ),
@@ -239,20 +239,24 @@ impl Data {
             .and_then(|(_, c)| c.records.get(&number))
     }
 
-    /// The configured repo `arg` names: `owner/name` or a URL in any letter
-    /// case, or a name alone that one configured repo has.
+    /// The snapshot repo `arg` names: `owner/name` or a URL in any letter
+    /// case, or a name alone that one repo has.
     fn repo(&self, arg: &str) -> Result<String, String> {
         let wanted = normalize_repo(arg);
-        let by_full = wanted
-            .as_ref()
-            .and_then(|w| self.cfg.repos.iter().find(|r| r.eq_ignore_ascii_case(w)));
+        let by_full = wanted.as_ref().and_then(|w| {
+            self.snap
+                .repos
+                .iter()
+                .find(|r| r.repo.eq_ignore_ascii_case(w))
+        });
         if let Some(r) = by_full {
-            return Ok(r.clone());
+            return Ok(r.repo.clone());
         }
         let by_name: Vec<&String> = self
-            .cfg
+            .snap
             .repos
             .iter()
+            .map(|r| &r.repo)
             .filter(|r| {
                 r.rsplit('/')
                     .next()
@@ -262,11 +266,16 @@ impl Data {
         match by_name.as_slice() {
             [one] => Ok((*one).clone()),
             [] => Err(format!(
-                "No configured repo matches {arg:?}. Configured: {}",
-                self.cfg.repos.join(", ")
+                "No repo matches {arg:?}. Repos: {}",
+                self.snap
+                    .repos
+                    .iter()
+                    .map(|r| r.repo.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             many => Err(format!(
-                "{arg:?} names more than one configured repo: {}",
+                "{arg:?} names more than one repo: {}",
                 many.iter()
                     .map(|r| r.as_str())
                     .collect::<Vec<_>>()
@@ -708,4 +717,52 @@ fn pull_request(args: &Map<String, Value>, src: &Sources, now: Time) -> Result<V
         },
         "closing_issues": rec.closing_issues,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_resolves_configured_and_added_snapshot_rows() {
+        let cfg = Config {
+            repos: vec!["o/app".into()],
+            ..Default::default()
+        };
+        let mut snap = Snapshot::default();
+        snap.sync_repos(&cfg.repos);
+        snap.set_added(&["extra/Tool".into(), "other/app".into()]);
+        snap.sync_repos(&cfg.repos);
+        let data = Data {
+            cfg,
+            snap,
+            found_snapshot: true,
+            caches: Vec::new(),
+            view: None,
+            viewer: None,
+            now: Utc::now(),
+        };
+        for row in &data.snap.repos {
+            assert_eq!(
+                data.repo(&row.repo.to_ascii_uppercase()),
+                Ok(row.repo.clone())
+            );
+            assert_eq!(
+                data.repo(&format!(
+                    "https://github.com/{}",
+                    row.repo.to_ascii_uppercase()
+                )),
+                Ok(row.repo.clone())
+            );
+        }
+        assert_eq!(data.repo(" TOOL "), Ok("extra/Tool".into()));
+        assert_eq!(
+            data.repo("APP"),
+            Err("\"APP\" names more than one repo: o/app, other/app".into())
+        );
+        assert_eq!(
+            data.repo("missing"),
+            Err("No repo matches \"missing\". Repos: o/app, extra/Tool, other/app".into())
+        );
+    }
 }

@@ -323,10 +323,7 @@ pub fn person_figures(view: &PeopleView, p: &PersonRow, window: &str, repo: &str
             *on_others.entry(r).or_default() += 1;
         }
     }
-    let held = |i: &&Item| {
-        i.work.state == "held_for_owner" || i.work.flags.iter().any(|f| f == "also_held_for_owner")
-    };
-    let held_items: Vec<&Item> = own.iter().copied().filter(held).collect();
+    let held_items: Vec<&Item> = own.iter().copied().filter(|i| is_held(i)).collect();
     let flow: Option<&Flow> = by_repo(p.flow.get(window), repo);
     let given: Option<&Given> = by_repo(p.given.get(window), repo);
     let response: Option<&Response> = by_repo(Some(&p.response), repo);
@@ -567,6 +564,43 @@ mod tests {
         );
         assert_eq!(waits_text(&rows[1].item, "ann-example"), "the owner");
         assert_eq!(waits_text(&rows[0].item, "ann-example"), "you");
+    }
+
+    #[test]
+    fn person_figures_count_every_owner_hold_once() {
+        let mut state = item("o/app", 1, "ann-example", "held_for_owner", &[]);
+        state.work.hold = Some(Hold::default());
+        let mut flag = item(
+            "o/app",
+            2,
+            "ann-example",
+            "changes_requested_by_maintainer",
+            &[],
+        );
+        flag.work.flags.push("also_held_for_owner".into());
+        let mut also = item("o/app", 3, "ann-example", "ci_running", &[]);
+        also.work.also.push("held_for_owner".into());
+        also.work.guess = true;
+        let mut overlap = state.clone();
+        overlap.number = 4;
+        overlap.work.flags = flag.work.flags.clone();
+        overlap.work.also = also.work.also.clone();
+        let unheld = item("o/app", 5, "ann-example", "ci_running", &[]);
+        let view = PeopleView {
+            items: vec![state, flag, also, overlap, unheld],
+            ..Default::default()
+        };
+        let person = PersonRow {
+            key: "ann-example".into(),
+            ..Default::default()
+        };
+        let figures = person_figures(&view, &person, "7d", "");
+        assert_eq!((figures.held, figures.held_guessed), (4, 3));
+        let mine = mine_rows(&view, &["o/app".into()], "ann-example");
+        for row in mine {
+            assert_eq!(row.held, row.item.number != 5);
+            assert_eq!(is_held(&row.item), row.held);
+        }
     }
 
     #[test]
