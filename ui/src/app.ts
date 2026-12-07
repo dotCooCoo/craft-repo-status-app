@@ -20,12 +20,13 @@ import {
   MINE_COLUMNS, heldTip, mineRows, mineValue, myLogin, nextMineSort, replyTip, waitsText,
   searchWords, matchesSearch, personSearchFields, personMatches, matchText, peopleGroups, groupTotals, GROUP_TOTALS_TIP,
   rankRowsOf, rankTotal, RANK_TOTALS_TIP,
+  TRACK_COLUMNS, TRACK_HINT, eventLabel, eventText, levelLabel, levelTip, pctText, peopleModeIn, peopleModeOf, trackBar, trackRows,
 } from './model.ts';
 import type {
   Column, Config, Meta, ParityField, RepoEntry, RepoStats, SettingField, Settings, Snapshot, Sort, Value,
   DetailRow, Flow, Given, Item, MainChecks, PeopleView, PersonDetail, PersonFigures, PersonResponse, PersonRow, Rank, RankColumn, RankMode, RankRow,
   RepoFigures, RepoFlow, RepoPeople,
-  StateTime, WorkState, MineRow,
+  StateTime, WorkState, MineRow, PeopleMode, TrackEvent, TrackRecord, TrackRow,
   Area, Audience, Canonical, Cell, Checklist, Counts, Dim, DocFile, Figure, Gap, GapFilter, Hours, Link, Parity, Src, StageStep,
 } from './model.ts';
 import { startPrs } from './pr-app.ts';
@@ -65,8 +66,10 @@ interface State {
   peopleSort: Sort;
   /** The people whose caret is open. */
   peopleOpen: Set<string>;
-  /** The People tab's sub-view: open work by state, or the rankings. */
-  peopleMode: 'work' | 'rankings';
+  /** The People tab's sub-view: open work by state, the rankings, or the Track record (drawn only while the view carries one). */
+  peopleMode: PeopleMode;
+  /** The Track record rows whose caret is open, as `repo|person`. */
+  trackOpen: Set<string>;
   rankMode: RankMode;
   rankSort: Sort;
   /** The people whose caret is open in the rankings. */
@@ -151,13 +154,15 @@ function dateCell(key: string, v: Value, text: string, now: number): HTMLElement
 function footText(c: Column, i: number, repos: number, t: Record<string, number>, window: string): string {
   if (i === 0) return `${repos} repos`;
   if ((c.kind !== 'num' && c.kind !== 'ratio') || (c.allTimeOnly === true && window !== ALL_TIME)) return '';
-  if (c.kind === 'ratio') return formatRatio(t[c.key] ?? 0);
-  return num(Math.round(t[c.key] ?? 0));
+  const n = t[c.key];
+  // A table with no repo that has a release comparison has no backlog total.
+  if (c.kind === 'ratio') return n === undefined ? '' : formatRatio(n);
+  return num(Math.round(n ?? 0));
 }
 
 // ───────────────────────────── people text ─────────────────────────────
-// The lines, cells and hints of the People tab and the Repos table's carets
-// that need none of the UI's state.
+// The lines, cells and hints of the People tab, My PRs and the Repos
+// table's carets that need none of the UI's state.
 
 /** How long an item has been in its state: "3h in state", or for an item not read yet when GitHub last saw it change. */
 function stateAge(i: Item, now: number): string {
@@ -177,6 +182,13 @@ function stateAgeNote(s: StateTime): string {
 /** Gives the focus back to the element under `scope` whose `data-focus` key is `focused`. */
 function refocus(scope: string, focused: string | undefined): void {
   if (focused) [...document.querySelectorAll<HTMLElement>(`${scope} [data-focus]`)].find((n) => n.dataset.focus === focused)?.focus();
+}
+
+/** The hint under the People tab's toolbar for sub-view `mode`. */
+function peopleHint(mode: PeopleMode): string {
+  if (mode === 'track') return TRACK_HINT;
+  if (mode === 'rankings') return '? marks a type set by a fallback rule, * an unverified count. Hover a header for what it counts.';
+  return 'Dotted states were read from comment text, not from GitHub fields; ? marks low confidence. Hover a state for its rule and sentence.';
 }
 
 /** A section of a detail: a heading and what follows it. */
@@ -361,7 +373,8 @@ export function start(api: Api, prRoute?: Route): () => void {
     peopleRepo: '',
     peopleSort: load<Sort>('peopleSort', { key: 'on_them', dir: 'desc' }),
     peopleOpen: new Set(),
-    peopleMode: load<string>('peopleMode', 'work') === 'rankings' ? 'rankings' : 'work',
+    peopleMode: peopleModeIn(load<string>('peopleMode', 'work')),
+    trackOpen: new Set(),
     rankMode: RANK_MODES.find((m) => m.id === load<string>('rankMode', 'merged'))?.id ?? 'merged',
     rankSort: load<Sort>('rankSort', { key: 'merged', dir: 'desc' }),
     rankOpen: new Set(),
@@ -1301,9 +1314,14 @@ export function start(api: Api, prRoute?: Route): () => void {
   }
 
   /** Sets the People tab's sub-view buttons, shows the pickers `mode` uses and hides the others, and sets the hint. */
-  function peopleModeControls(mode: State['peopleMode']): void {
+  function peopleModeControls(mode: PeopleMode): void {
     const ranking = mode === 'rankings';
-    document.querySelectorAll<HTMLElement>('#people-view .seg').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.pmode === mode)));
+    document.querySelectorAll<HTMLElement>('#people-view .seg').forEach((b) => {
+      b.setAttribute('aria-selected', String(b.dataset.pmode === mode));
+      // The Track record button shows only while the config turns it on.
+      if (b.dataset.pmode === 'track') b.hidden = !state.people?.track;
+    });
+    $('people-window').hidden = mode === 'track';
     const rankSel = $<HTMLSelectElement>('people-rank');
     if (!rankSel.options.length) rankSel.append(...RANK_MODES.map((m) => el('option', { value: m.id }, m.label)));
     if (rankSel.value !== state.rankMode) rankSel.value = state.rankMode;
@@ -1319,9 +1337,7 @@ export function start(api: Api, prRoute?: Route): () => void {
     rankSel.hidden = !ranking;
     typeSel.hidden = !ranking || state.rankMode !== 'type';
     const hint = $('people-hint');
-    hint.textContent = ranking
-      ? '? marks a type set by a fallback rule, * an unverified count. Hover a header for what it counts.'
-      : 'Dotted states were read from comment text, not from GitHub fields; ? marks low confidence. Hover a state for its rule and sentence.';
+    hint.textContent = peopleHint(mode);
     hint.title = hint.textContent;
     $<HTMLInputElement>('people-group').checked = state.peopleGroup;
     const search = $<HTMLInputElement>('people-search');
@@ -1330,7 +1346,8 @@ export function start(api: Api, prRoute?: Route): () => void {
 
   function renderPeople(snap: Snapshot): void {
     const repos = peoplePickers(snap);
-    peopleModeControls(state.peopleMode);
+    const mode = peopleModeOf(state.peopleMode, state.people);
+    peopleModeControls(mode);
     const words = searchWords(state.peopleQuery);
     const matches = $('people-matches');
     const v = state.people;
@@ -1343,7 +1360,12 @@ export function start(api: Api, prRoute?: Route): () => void {
       $('people-main').replaceChildren(el('p', { class: 'empty' }, peopleLoading ? 'Loading people…' : NO_RECORDS));
       return;
     }
-    if (state.peopleMode === 'rankings') {
+    if (mode === 'track' && v.track) {
+      // The search does not filter the Track record.
+      matches.textContent = '';
+      renderTrack(v.track);
+      refocus('#people-main', focused);
+    } else if (mode === 'rankings') {
       const [shown, listed, pending] = renderRankings(v, repos);
       // A repo still being asked for can add matches, so the count waits for it.
       matches.textContent = pending ? '' : matchText(shown, listed, words);
@@ -1546,13 +1568,34 @@ export function start(api: Api, prRoute?: Route): () => void {
     const body = el('tbody');
     for (const r of rows) {
       body.append(el('tr', { class: classes('mine-row', r.needsMe && 'needs-me'), dataset: { key: `${r.item.repo}#${r.item.number}` } },
-        MINE_COLUMNS.map((c) => el('td', { class: c.text ? 'text' : '' }, mineCell(c.key, r, login, now)))));
+        MINE_COLUMNS.map((c) => el('td', { class: c.text ? 'text' : '', dataset: { column: c.key } }, mineCell(c.key, r, login, now)))));
     }
     if (!rows.length) {
       const text = state.mineNeedsOnly ? `Nothing by ${login} needs you right now.` : `No open pull requests by ${login} in the configured repos.`;
       body.append(el('tr', {}, el('td', { colspan: MINE_COLUMNS.length, class: 'empty' }, text)));
     }
     main.replaceChildren(el('table', { class: 'people-table', id: 'mine-table' }, el('thead', {}, head), body));
+  }
+
+  function refreshMineTimes(snap: Snapshot): void {
+    const login = myLogin(state.people);
+    if (!login) return;
+    const now = Date.now();
+    const rows = new Map(mine(snap.repos.map((r) => r.repo), state.mineNeedsOnly)
+      .map((r) => [`${r.item.repo}#${r.item.number}`, r]));
+    for (const row of document.querySelectorAll<HTMLTableRowElement>('#mine-table tr.mine-row')) {
+      const r = rows.get(row.dataset.key!);
+      if (!r) continue;
+      const cell = (key: string) => row.querySelector<HTMLElement>(`[data-column="${key}"] > span`);
+      const reply = cell('reply');
+      if (reply && r.reply) reply.title = replyTip(r.reply, now);
+      const held = cell('held');
+      if (held && r.held) held.title = heldTip(r.item, now);
+      const inState = cell('in_state');
+      if (inState) inState.textContent = durationText(mineValue(r, 'in_state', login, now) as number | null);
+      const age = cell('age');
+      if (age) age.textContent = ago(r.item.created_at, now);
+    }
   }
 
   /** Shows My PRs and draws it when it was hidden or something it shows changed. */
@@ -1565,6 +1608,8 @@ export function start(api: Api, prRoute?: Route): () => void {
       mineRedraw = false;
       mineDrawnFor = repos;
       renderMine(snap);
+    } else {
+      refreshMineTimes(snap);
     }
   }
 
@@ -1573,6 +1618,120 @@ export function start(api: Api, prRoute?: Route): () => void {
     const needs = mine(state.snap?.repos.map((r) => r.repo) ?? [], true).length;
     $('mine-count').textContent = needs ? String(needs) : '';
     $('mine-count').title = `${needs} of your open pull requests wait on you or for your reply`;
+  }
+
+  // ───────────────────────────── track record ─────────────────────────────
+  // The People tab's Track record view, drawn only while the People view
+  // carries one (`people.track_record` on). One row per person per repo in
+  // the host's order; the viewing user's rows sit apart under You.
+
+  /** A level as a chip whose hover gives its rule and evidence. */
+  function levelChip(r: TrackRow, windowDays: number): HTMLElement {
+    return el('span', { class: `level ${r.level.replace('_', '-')}`, title: levelTip(r, windowDays) }, levelLabel(r.level));
+  }
+
+  /** The fault rate's interval as a band and the baseline as a line, both on one scale. */
+  function rateBar(r: TrackRow): HTMLElement | null {
+    const b = trackBar(r);
+    if (!b || r.low === null || r.high === null) return null;
+    const pos = (x: number) => `${(Math.min(1, x) * 100).toFixed(1)}%`;
+    const base = r.baseline ? `; baseline ${pctText(r.baseline.rate)}` : '';
+    const tip = `${pctText(r.faults / Math.max(1, r.counted))}, 90% interval ${pctText(r.low)} to ${pctText(r.high)}${base}. The bar runs from 0 to ${pctText(b.scale)}.`;
+    return el('span', { class: 'rate-bar', title: tip, 'aria-label': tip },
+      el('span', { class: 'rate-band', style: `left: ${pos(b.low)}; width: ${pos(Math.max(0, b.high - b.low))}` }),
+      b.base === null ? null : el('span', { class: 'rate-base', style: `left: ${pos(b.base)}` }));
+  }
+
+  /** One Track record row: the person, the repo, the level and the figures behind it, with a caret that lists every event. */
+  function trackRowEl(r: TrackRow, t: TrackRecord, open: boolean): HTMLTableRowElement {
+    const entry = state.snap?.repos.find((e) => e.repo.toLowerCase() === r.repo.toLowerCase());
+    const openKey = `${r.repo}|${r.key}`;
+    const plain = (n: number) => el('span', { class: n ? '' : 'zero' }, num(n));
+    const cells: Node[] = [
+      el('span', { class: 'person' },
+        el('button', {
+          class: 'caret', 'aria-expanded': String(open),
+          'aria-label': `${open ? 'Hide' : 'Show'} ${r.login}’s track record in ${shortName(r.repo)}`,
+          dataset: { focus: `track-caret:${openKey}` },
+          onclick: () => {
+            if (state.trackOpen.has(openKey)) state.trackOpen.delete(openKey);
+            else state.trackOpen.add(openKey);
+            redrawPeople();
+          },
+        }, open ? '▾' : '▸'),
+        link(r.login, `https://github.com/${r.login}`, 'who'),
+        r.name ? el('span', { class: 'name', title: r.name }, r.name) : null,
+        r.new_to_repo ? el('span', { class: 'track-tag', title: 'Their first pull request here was their first contribution to the repo.' }, 'new to this repo') : null),
+      el('span', {}, appIcon(entry ?? { repo: r.repo }), ' ', shortName(r.repo)),
+      el('span', {}, levelChip(r, t.window_days),
+        r.recent_fault ? el('span', { class: 'track-tag recent', title: 'A confirmed fault in the last 7 days. It does not change the level.' }, `fault ${r.recent_fault.slice(0, 10)}`) : null),
+      plain(r.counted),
+      plain(r.faults),
+      rateBar(r) ?? el('span', { class: 'zero' }, ''),
+      plain(r.clean),
+      el('span', { class: r.maintainer_commits ? '' : 'zero', title: `${r.maintainer_commits} maintainer commits on ${r.landed} counted landings` }, num(r.maintainer_commits)),
+      plain(r.waiting),
+      plain(r.pending),
+    ];
+    return el('tr', { class: classes('track-row', r.you && 'you'), dataset: { key: r.key, repo: r.repo } }, ...cells.map((c) => el('td', {}, c)));
+  }
+
+  /** One event in a Track record caret: what it is, the pull request, its date, the rule, the other pull request and its tags. */
+  function trackEventLine(e: TrackEvent): HTMLElement {
+    const other = e.other;
+    const by = other?.author ? el('span', { class: 'muted' }, ` by ${other.author}`) : null;
+    return el('div', { class: classes('track-event', e.fault && 'fault'), title: eventText(e) },
+      el('span', { class: 'kind' }, eventLabel(e.kind)), ' ',
+      link(`#${e.number}`, e.url), ' ', e.title, ' ',
+      el('span', { class: 'muted' }, e.at ? e.at.slice(0, 10) : 'undated'), ' · ', e.rule,
+      other ? el('span', {}, ' · ', link(`#${other.number}`, other.url), by) : null,
+      e.involves_you ? el('span', { class: 'track-tag' }, 'involves you') : null,
+      e.ci_did_not_run ? el('span', { class: 'track-tag' }, 'CI did not run') : null);
+  }
+
+  /** The detail under an open Track record row: the level's rule and baseline, the figures, then every fault and every listed event. */
+  function trackDetail(r: TrackRow, t: TrackRecord): HTMLElement {
+    const p = (text: string) => el('p', { class: 'small' }, text);
+    const faults = r.events.filter((e) => e.fault);
+    const listed = r.events.filter((e) => !e.fault);
+    const b = r.baseline;
+    let baseline: HTMLElement | null = null;
+    if (b) {
+      const pool = b.scope === 'repo' ? 'the other authors in this repo' : 'authors across the repos, since this repo has fewer than 5 other authors with a long enough record';
+      baseline = p(`The baseline, ${pctText(b.rate)}, pools ${num(b.faults)} faults in ${num(b.counted)} counted pull requests by ${b.authors.join(', ')} (${pool}).`);
+    }
+    return el('div', { class: 'track-detail' },
+      p(r.rule),
+      baseline,
+      p(`${num(r.prs)} pull requests opened in the last ${t.window_days} days: ${num(r.mature)} at least 7 days old, ${num(r.decided)} of them decided; ${num(r.counted)} counted; ${num(r.waiting)} waiting for review; ${num(r.pending)} merged in the last 72 hours.`),
+      r.ci_ran >= 3 ? p(`Checks ran on ${num(r.ci_ran)} decided pull requests; on ${num(r.ci_own)} a check failed that passed on main when it ran.`) : null,
+      el('h4', {}, `Confirmed faults (${faults.length})`),
+      faults.length ? el('div', {}, faults.map(trackEventLine)) : el('p', { class: 'muted small' }, 'None.'),
+      el('h4', {}, `Listed, not counted (${listed.length})`),
+      listed.length ? el('div', {}, listed.map(trackEventLine)) : el('p', { class: 'muted small' }, 'None.'));
+  }
+
+  /** The Track record view: the rows of the People repo picker's repo in the host's order, the viewing user's rows apart under You. */
+  function renderTrack(t: TrackRecord): void {
+    const span = TRACK_COLUMNS.length;
+    const head = el('tr', { class: 'cols' }, TRACK_COLUMNS.map((c) => el('th', { title: c.title }, c.label)));
+    const body = el('tbody');
+    const add = (r: TrackRow) => {
+      const open = state.trackOpen.has(`${r.repo}|${r.key}`);
+      body.append(trackRowEl(r, t, open));
+      if (open) body.append(el('tr', { class: 'detail', dataset: { key: r.key, repo: r.repo } }, el('td', { colspan: span }, trackDetail(r, t))));
+    };
+    const { rows, you } = trackRows(t, state.peopleRepo);
+    rows.forEach(add);
+    if (you.length) {
+      body.append(el('tr', { class: 'you-head' }, el('td', { colspan: span }, 'You: your own record, outside the order and left out of every baseline')));
+      you.forEach(add);
+    }
+    if (!body.childElementCount) {
+      body.append(el('tr', {}, el('td', { colspan: span, class: 'empty' }, `Nobody outside the maintainers opened a pull request here in the last ${t.window_days} days.`)));
+    }
+    $('people-main').replaceChildren(el('table', { class: 'people-table', id: 'track-table' }, el('thead', {}, head), body),
+      el('p', { class: 'muted small' }, `Pull requests opened in the last ${t.window_days} days. A level never feeds the work states, the rankings or My PRs.`));
   }
 
   // ───────────────────────────── repo carets ─────────────────────────────
@@ -2662,7 +2821,7 @@ export function start(api: Api, prRoute?: Route): () => void {
   });
   $('people-repo').addEventListener('change', (e) => { state.peopleRepo = (e.target as HTMLSelectElement).value; redrawPeople(); });
   document.querySelectorAll<HTMLElement>('#people-view .seg').forEach((b) => b.addEventListener('click', () => {
-    state.peopleMode = b.dataset.pmode === 'rankings' ? 'rankings' : 'work';
+    state.peopleMode = peopleModeIn(b.dataset.pmode);
     save('peopleMode', state.peopleMode);
     redrawPeople();
   }));
