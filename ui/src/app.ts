@@ -150,13 +150,17 @@ function dateCell(key: string, v: Value, text: string, now: number): HTMLElement
   return el('span', { title: localTime(String(v)), class: old ? 'old' : '' }, text);
 }
 
-/** A footer cell's text: the repo count under the first column, totals under count columns (all-time-only ones in the All time window), and the ratio of the totals under a ratio column. */
-function footText(c: Column, i: number, repos: number, t: Record<string, number>, window: string): string {
-  if (i === 0) return `${repos} repos`;
+/** A footer cell's text: the count of `shown` under the first column, totals under count columns (all-time-only ones in the All time window), and the ratio of the totals under a ratio column, with `~` when a repo in it has an estimated count. */
+function footText(c: Column, i: number, shown: readonly RepoEntry[], t: Record<string, number>, window: string): string {
+  if (i === 0) return `${shown.length} repos`;
   if ((c.kind !== 'num' && c.kind !== 'ratio') || (c.allTimeOnly === true && window !== ALL_TIME)) return '';
   const n = t[c.key];
-  // A table with no repo that has a release comparison has no backlog total.
-  if (c.kind === 'ratio') return n === undefined ? '' : formatRatio(n);
+  if (c.kind === 'ratio') {
+    // A table with no repo that has a release comparison has no backlog total.
+    if (n === undefined) return '';
+    const approximate = shown.some((e) => value(e, c.key, window) !== null && e.stats?.since_build?.basis !== 'exact');
+    return `${approximate ? '~' : ''}${formatRatio(n)}`;
+  }
   return num(Math.round(n ?? 0));
 }
 
@@ -756,10 +760,13 @@ export function start(api: Api, prRoute?: Route): () => void {
       pendingOrder = false;
     }
     const t = totals(shown, state.window);
-    const foot = footRow ??= el('tr', {}, COLUMNS.map((_, i) => el('td', { class: groupStart(i) })));
+    const foot = footRow ??= el('tr', {}, COLUMNS.map((c, i) => el('td', {
+      class: groupStart(i),
+      title: c.key === 'pr_backlog' ? 'Open PRs per unreleased commit for repos with known open PR and unreleased counts' : null,
+    })));
     if (foot.parentNode !== $('tfoot')) $('tfoot').replaceChildren(foot);
     COLUMNS.forEach((c, i) => {
-      foot.cells[i]!.textContent = footText(c, i, shown.length, t, state.window);
+      foot.cells[i]!.textContent = footText(c, i, shown, t, state.window);
     });
   }
 

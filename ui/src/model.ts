@@ -652,26 +652,25 @@ export function buildRate(entry: RepoEntry): number | null {
   return secs > 0 ? s.latest_build_downloads / secs : null;
 }
 
-/** Commits on main since the latest build, or `null` when that isn't known. */
+/** The function returns commits on main since the latest build, or `null` when the count is unknown. */
 const unreleased = (e: RepoEntry): number | null => e.stats?.since_build?.commits ?? null;
 
 /**
- * Open PRs per unreleased commit: work still waiting in PRs rather than on its
- * way into the next release. Never NaN or infinite: with nothing unreleased it
- * is the open PR count (as if divided by one).
+ * The function returns open PRs per unreleased commit. When no commits are unreleased, it
+ * returns the open PR count.
  */
 export function prBacklog(openPrs: number, unreleasedCommits: number): number {
   return unreleasedCommits > 0 ? openPrs / unreleasedCommits : openPrs;
 }
 
-/** `prBacklog` for a row; `null` when either count is unknown. */
+/** The function returns `prBacklog` for a row, or `null` when either count is unknown. */
 export function backlog(entry: RepoEntry): number | null {
   const prs = entry.stats?.open_prs;
   const commits = unreleased(entry);
   return typeof prs === 'number' && commits !== null ? prBacklog(prs, commits) : null;
 }
 
-/** Positive ratios below 0.01 use a threshold; other ratios use at most two decimal places. */
+/** Positive ratios below 0.01 display as `<0.01`; other ratios use at most two decimal places. */
 export function formatRatio(v: number): string {
   if (v > 0 && v < 0.01) return '<0.01';
   if (v >= 10) return String(Math.round(v));
@@ -1035,7 +1034,7 @@ function statsText(s: RepoStats, key: string, v: Value, col: Column | undefined,
   switch (key) {
     case 'urgency': return String(Math.round(Number(v)));
     case 'latest_build_rate': return v === null ? '—' : formatRate(Number(v));
-    case 'pr_backlog': return v === null ? '—' : formatRatio(Number(v));
+    case 'pr_backlog': return v === null ? '—' : `${s.since_build?.basis === 'exact' ? '' : '~'}${formatRatio(Number(v))}`;
     case 'commits_since_build': return lagText(s, v);
     case 'latest_build': return buildText(s, v);
   }
@@ -1642,6 +1641,7 @@ export function areasByDrag(areas: readonly Area[]): { areas: Area[]; byHours: b
   const key = (a: Area) => (byHours ? cellValue(a.hours)?.hi ?? -1 : a.shortfall ?? -1);
   return { areas: [...areas].sort((a, b) => key(b) - key(a)), byHours };
 }
+
 // ───────────────────────────── people tab ─────────────────────────────
 // The People tab's data: mirrors `PeopleView` and its parts in
 // crates/craft-core/src/people/view.rs, and `WorkState` in states.rs. It
@@ -1906,7 +1906,7 @@ export const ALL_REPOS = '*';
 /** The state of a pull request whose timeline has not been read yet: `NOT_READ_YET` in states.rs. */
 export const NOT_READ_YET = 'not_read_yet';
 
-/** The states in rule order, with their labels. */
+/** The states in rule order, with their labels: `STATE_LABELS` in rows.rs. */
 export const STATE_LABELS: Readonly<Record<string, string>> = {
   author_stepped_back: 'Author stepped back',
   held_for_owner: 'Held for owner',
@@ -2028,10 +2028,13 @@ export const firstRole = (w: WorkState): RoleGroup => (w.state === NOT_READ_YET 
 /** Whether `item` waits on the person `key`: their own item that waits on the author, an item where they made the last maintainer request or comment, or a hold they own. */
 export const waitsOn = (item: Item, key: string): boolean => item.work.waits_for.includes(key);
 
-const held = (i: Item): boolean => i.work.state === 'held_for_owner' || i.work.flags.includes('also_held_for_owner');
+const held = (i: Item): boolean => i.work.state === 'held_for_owner'
+  || i.work.flags.includes('also_held_for_owner')
+  || i.work.also.includes('held_for_owner')
+  || Boolean(i.work.hold);
 
 /** The open pull requests held for the owner, which the tab's badge counts. */
-export const heldCount = (view: PeopleView | null | undefined): number => view?.items.filter((i) => i.work.hold).length ?? 0;
+export const heldCount = (view: PeopleView | null | undefined): number => view?.items.filter(held).length ?? 0;
 
 /** One person's figures for the table, for one window and one repo ('' for every repo). */
 export interface PersonFigures {
@@ -2081,7 +2084,7 @@ function byRepo<T>(rec: Record<string, T> | undefined, repo: string): T | null {
   return key === undefined ? null : rec[key]!;
 }
 
-/** `p`'s figures in `window` for `repo` ('' for every repo). */
+/** `p`'s figures in `window` for `repo` ('' for every repo): `person_figures` in rows.rs. */
 export function personFigures(view: PeopleView, p: PersonRow, window: string, repo: string): PersonFigures {
   const items = repoItems(view, repo);
   const own = items.filter((i) => i.author === p.key);
@@ -2601,6 +2604,8 @@ export function repoFigures(view: PeopleView, repo: string, window: string, now:
 // ───────────────────────────── my prs ─────────────────────────────
 // The My PRs tab lists the People view's open items whose author is one
 // login, in the configured repos, with a blocker from each item's work state.
+// crates/craft-core/src/people/rows.rs works out the same rows, and the
+// People tab's Work rows, for craft-mcp: change both together.
 
 /** The login My PRs lists: `people.my_login` from the config, otherwise the token's user; null before either is known. */
 export function myLogin(view: Pick<PeopleView, 'my_login' | 'viewer'> | null | undefined): string | null {
@@ -2656,7 +2661,7 @@ function toneOf(item: Item, login: string): Tone {
 }
 
 /** Whether `item` is held for the owner: its state, a request that also carries a hold, or a hold that an earlier rule outranked. */
-export const isHeld = (i: Item): boolean => held(i) || i.work.also.includes('held_for_owner');
+export const isHeld = held;
 
 /** Who `item` waits on, with "you" for `login`. */
 export function waitsText(item: Item, login: string): string {

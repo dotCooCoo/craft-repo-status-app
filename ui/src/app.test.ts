@@ -2686,11 +2686,14 @@ test('the toggles hide repos on the Parity tab and its badge too', async () => {
   assert.equal(h.doc.getElementById('parity-count')!.textContent, '3');
 });
 
-test('the backlog displays positive tiny ratios and leaves an unavailable footer empty', async () => {
+test('the backlog marks estimates, preserves tiny ratios, and leaves unknown totals empty', async () => {
   const i = COLUMNS.findIndex((c) => c.key === 'pr_backlog');
-  const h = await setup({ snap: snapshot([repo('alpha', { open_prs: 1, since_build: { commits: 300, basis: 'exact', from_sha: 'x' } })]) });
+  const h = await setup({ snap: snapshot([repo('alpha', { open_prs: 1, since_build: { commits: 300, basis: 'branched', from_sha: 'x' } })]) });
   const cell = () => h.row('alpha').cells[i]!.textContent;
   const foot = () => (h.doc.querySelector('#tfoot tr') as HTMLTableRowElement).cells[i]!.textContent;
+  assert.equal(cell(), '~<0.01');
+  assert.equal(foot(), '~<0.01');
+  h.emit('craft:snapshot', snapshot([repo('alpha', { open_prs: 1, since_build: { commits: 300, basis: 'exact', from_sha: 'x' } })]));
   assert.equal(cell(), '<0.01');
   assert.equal(foot(), '<0.01');
   h.emit('craft:snapshot', snapshot([repo('alpha', { open_prs: 1, since_build: null })]));
@@ -2701,6 +2704,17 @@ test('the backlog displays positive tiny ratios and leaves an unavailable footer
   h.emit('craft:snapshot', snapshot([repo('alpha', { open_prs: 0, since_build: { commits: 300, basis: 'exact', from_sha: 'x' } })]));
   assert.equal(cell(), '0');
   assert.equal(foot(), '0');
+});
+
+test('the backlog footer names the repos included in its ratio', async () => {
+  const i = COLUMNS.findIndex((c) => c.key === 'pr_backlog');
+  const h = await setup({ snap: snapshot([
+    repo('alpha', { open_prs: 1, since_build: { commits: 1, basis: 'exact', from_sha: 'x' } }),
+    repo('beta', { open_prs: 100, since_build: null }),
+  ]) });
+  const foot = (h.doc.querySelector('#tfoot tr') as HTMLTableRowElement).cells[i]!;
+  assert.equal(foot.textContent, '1');
+  assert.match(foot.title, /repos with known open PR and unreleased counts/);
 });
 
 test('Total DLs sits with the activity columns and only counts under All time', async () => {

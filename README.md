@@ -14,6 +14,8 @@ CodeRabbit's findings and Claude's summaries. Everything runs locally: no server
     and it is unit-tested.
   - `craft-github`: the GitHub GraphQL/REST fetcher, plus a `craft-fetch` CLI
     that prints a table, for debugging.
+  - `craft-mcp`: a read-only MCP server over the app's cache (see
+    [MCP server](#mcp-server)).
   - `pr-core`: the PR model, CodeRabbit parser, landing heuristics, overlap
     detection, fetch schedule and PR cache. No network either.
   - `pr-github`: the PR fetcher, plus a `pr-fetch` CLI for debugging.
@@ -118,10 +120,10 @@ sort by a column again.
   since the two split. When they share no history, it counts the `main`
   commits newer than the tag's commit. Both estimates show a `~`. Click the
   number to open the comparison on GitHub.
-- **PR Backlog** is open PRs divided by unreleased commits: how much work is
-  still waiting in PRs rather than on its way into the next release. High
-  means a repo needs work landed; with nothing unreleased it is just the open
-  PR count. The footer divides the column totals.
+- **PR Backlog** divides open PRs by unreleased commits. A higher value means
+  more PRs remain open relative to unreleased commits. When no commits
+  are unreleased, the value equals the open PR count. The footer includes only
+  repos with known open PR and unreleased commit counts. A `~` marks estimates.
 - **Downloads** add up every OS and package type: dmg, msi, AppImage, deb,
   rpm, flatpak, zips and tarballs. Checksum lists, signatures, `.zsync` delta
   files and updater manifests are left out, because machines fetch them, not
@@ -647,6 +649,8 @@ above the 150 where the Downloads tab's polling pauses itself.
   - `prs/<owner>@<repo>.json`: each repo's pull request records for the
     People tab, saved after each stage of an update; `roster.json` keeps a
     downloaded roster for an hour. People data stays out of `snapshot.json`.
+  - `viewer.json`: the login of the user the GitHub token belongs to, as
+    the app last read it, for `craft-mcp`.
 - A third cache, `~/Library/Caches/craft-github-cache/`, is shared by this
   polling and the PR tab's. Everything in it can be deleted.
   - `prs/<owner>@<repo>.json`: a ledger of each repo's PRs, which is where the
@@ -758,6 +762,47 @@ The `[people]` table sets up the People tab:
   `{ "storytold/vectorcraft" = ["wasm32 clippy"] }`): terms by repo that mark
   a failure outside the repo's gate. A follow-up whose sentence about a pull
   request names one is not read as naming a defect.
+
+## MCP server
+
+`craft-mcp` is a read-only [MCP](https://modelcontextprotocol.io) server
+that gives an agent what the window shows. It speaks JSON-RPC over stdin and
+stdout. Each call reads the config file and `snapshot.json` in
+`~/Library/Caches/craft-status/`. The tools about pull requests also read the
+`prs/` records, the kept roster and `viewer.json`. It does not send requests
+to GitHub, write files or show the token. Its tools are:
+
+- `repos`: each repo's row in the Repos table, with the age of its data.
+- `repo`: one repo's stats, urgent issues, open pull requests by work state,
+  checks on `main` and pull request flow.
+- `my_prs`: the My PRs rows, with each pull request's failing checks and
+  mergeable state. It lists the pull requests of `people.my_login`, or of the
+  token's user as the app last read it.
+- `people`: the People tab's Work rows for a window, in every repo or one.
+- `pull_request`: one pull request's record and work state, with the rule
+  that set it.
+
+Names appear only when the config sets a roster, as in the People tab. The
+answers are as old as the app's last fetch, and each one gives the times.
+
+Build it, then add the binary to your MCP client's servers:
+
+```sh
+cargo build --release -p craft-mcp    # target/release/craft-mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "craft-status": {
+      "command": "/path/to/craft-repo-status-app/target/release/craft-mcp"
+    }
+  }
+}
+```
+
+`--cache-dir DIR` and `--config FILE` read another cache directory or config
+file.
 
 ## Build, install, test
 

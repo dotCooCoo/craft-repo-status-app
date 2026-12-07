@@ -1197,6 +1197,13 @@ mod tests {
         assert_eq!(row.fix_ready, 1);
         assert_eq!(row.no_fix, 0);
         assert!(!s.repos.contains_key("o/unlisted"));
+        let watched = vec!["o/r".to_string()];
+        let issue = issues(&s, &watched, &cfg, &facts)
+            .into_iter()
+            .find(|row| row.repo == "o/unlisted")
+            .unwrap();
+        assert_eq!(issue.fixes.len(), 1);
+        assert_eq!(issue.stage, IssueStage::FixReady);
     }
 
     #[test]

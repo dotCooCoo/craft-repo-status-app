@@ -34,7 +34,7 @@ use craft_core::people::record::PrCache;
 use craft_core::people::roster::{self, RosterRow};
 use craft_core::people::track;
 use craft_core::people::view::{assemble, PeopleView};
-use craft_core::people::Directory;
+use craft_core::people::{viewer, Directory};
 use craft_core::{
     Cache, Config, MainCi, PrLedger, RepoEntry, Schedule, SharedCache, Snapshot, TokenStatus,
     WindowState,
@@ -1098,6 +1098,7 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
     if let Some((_, resume)) = &people_limit {
         share_backoff(&state, *resume);
     }
+    let mut manual = false;
     let paused = {
         let mut snap = state.snapshot.lock().unwrap();
         snap.sync_repos(&cfg.repos);
@@ -1143,10 +1144,14 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
         // Rows refreshed by hand go first, and are always fetched in full.
         let due = (!paused && limited.is_none())
             .then(|| {
-                snap.take_requested().or_else(|| {
-                    snap.next_due(now, &schedule(pacing))
-                        .map(|e| e.repo.clone())
-                })
+                snap.take_requested()
+                    .inspect(|_| {
+                        manual = true;
+                    })
+                    .or_else(|| {
+                        snap.next_due(now, &schedule(pacing))
+                            .map(|e| e.repo.clone())
+                    })
             })
             .flatten();
         snap.refreshing = due.is_some();
@@ -1177,6 +1182,8 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
     let acted = result.is_some();
     if let Some(result) = result {
         let fetched = due.is_some() && result.is_ok();
+        // A row refreshed by hand that met a rate limit is asked for again.
+        let retry_manual = manual && matches!(&result, Err(GhError::RateLimited(_)));
         let now = Utc::now();
         let mut snap = state.snapshot.lock().unwrap();
         let (pause, error) = match result {
@@ -1221,6 +1228,9 @@ fn step(app: &AppHandle, pacing: &mut Pacing) {
         drop(session);
         snap.refreshing = false;
         snap.fetching = None;
+        if let (true, Some(repo)) = (retry_manual, &due) {
+            snap.request(repo);
+        }
         // Keep a config error up until the file is fixed.
         if !snap
             .error
@@ -1426,6 +1436,14 @@ fn spawn_people(app: AppHandle) {
                 if job.fetch {
                     run_people(&app, &job, &mut runs);
                 } else {
+                    if let Some(cache) = &state.cache {
+                        let token = resolve_token(&job.cfg.github_token).ok();
+                        clear_viewer_for_token(
+                            cache.dir(),
+                            &mut runs.viewer,
+                            token.as_ref().map(|t| t.value.as_str()),
+                        );
+                    }
                     load_people(&app, &job.cfg, runs.viewer.login.as_deref());
                 }
             }
@@ -1456,7 +1474,7 @@ fn run_people(app: &AppHandle, job: &PeopleJob, runs: &mut PeopleRuns) {
             if let Some(shared) = &state.shared {
                 gh = gh.with_lease(shared.clone(), LEASE_PATIENCE);
             }
-            runs.viewer.for_token(&token, || gh.viewer_login());
+            viewer_for_token(cache.dir(), &mut runs.viewer, &token, || gh.viewer_login());
             update_people(
                 app,
                 &gh,
@@ -1466,8 +1484,50 @@ fn run_people(app: &AppHandle, job: &PeopleJob, runs: &mut PeopleRuns) {
                 interval,
                 &mut runs.viewer.login,
             );
+            keep_viewer(cache.dir(), runs.viewer.login.as_deref(), &token, now);
         }
-        Err(e) => eprintln!("people: {e}"),
+        Err(e) => {
+            clear_viewer_for_token(cache.dir(), &mut runs.viewer, None);
+            eprintln!("people: {e}");
+        }
+    }
+}
+
+/// Reads the login for `token` into `viewer` ([`Viewer::for_token`]). When
+/// `token` replaces an earlier one, it first removes the login kept in `dir`
+/// for `craft-mcp` ([`viewer::forget`]), and logs a failure.
+fn viewer_for_token(
+    dir: &Path,
+    viewer: &mut Viewer,
+    token: &str,
+    ask: impl FnOnce() -> Result<String, GhError>,
+) {
+    clear_viewer_for_token(dir, viewer, Some(token));
+    viewer.for_token(token, ask);
+}
+
+fn clear_viewer_for_token(dir: &Path, viewer: &mut Viewer, token: Option<&str>) {
+    let fingerprint = token.map(viewer::fingerprint);
+    if token.is_none()
+        || viewer::load(dir).is_some_and(|kept| kept.token_fingerprint != fingerprint)
+    {
+        if let Err(e) = viewer::forget(dir) {
+            eprintln!("people: removing the earlier token's login: {e}");
+        }
+    }
+    if token.is_none_or(|token| viewer.token != token) {
+        viewer.token = token.unwrap_or_default().to_string();
+        viewer.login = None;
+    }
+}
+
+/// Keeps the token user's `login`, read at `now`, in `dir`'s `viewer.json`
+/// for `craft-mcp` ([`viewer::keep_for_token`]), and logs a failure.
+fn keep_viewer(dir: &Path, login: Option<&str>, token: &str, now: DateTime<Utc>) {
+    if let Some(login) = login {
+        if let Err(e) = viewer::keep_for_token(dir, login, token, now) {
+            eprintln!("people: keeping the token's login: {e}");
+        }
     }
 }
 
@@ -2505,6 +2565,66 @@ mod tests {
             snap.repos[0].stats.as_ref().unwrap().recent["7d"].prs_opened,
             3
         );
+    }
+
+    #[test]
+    fn the_token_users_login_is_kept_for_craft_mcp() {
+        let dir = std::env::temp_dir().join(format!("craft-status-viewer-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let at = |h: u32| {
+            format!("2026-10-18T{h:02}:00:00Z")
+                .parse::<DateTime<Utc>>()
+                .unwrap()
+        };
+        keep_viewer(&dir, None, "t1", at(1));
+        assert_eq!(viewer::load(&dir), None, "no login, no file");
+        keep_viewer(&dir, Some("Ann-Example"), "t1", at(2));
+        keep_viewer(&dir, Some("ann-example"), "t1", at(3));
+        let kept = viewer::load(&dir).unwrap();
+        assert_eq!(
+            (kept.login.as_str(), kept.read_at),
+            ("Ann-Example", Some(at(2))),
+            "kept once, not rewritten for another letter case"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_token_removes_the_login_kept_for_craft_mcp() {
+        let dir =
+            std::env::temp_dir().join(format!("craft-status-new-token-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let at = "2026-10-18T01:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        keep_viewer(&dir, Some("Ann-Example"), "old-token", at);
+        let mut v = Viewer::default();
+        clear_viewer_for_token(&dir, &mut v, Some("old-token"));
+        assert_eq!(
+            viewer::load(&dir).map(|k| k.login).as_deref(),
+            Some("Ann-Example")
+        );
+        viewer_for_token(&dir, &mut v, "t1", || Err(GhError::Unauthorized));
+        assert_eq!(
+            viewer::load(&dir).map(|k| k.login).as_deref(),
+            None,
+            "a new token clears the login even on the first read after launch"
+        );
+        viewer_for_token(&dir, &mut v, "t1", || Ok("Ann-Example".into()));
+        viewer_for_token(&dir, &mut v, "t2", || Err(GhError::Unauthorized));
+        assert_eq!(v.login, None);
+        assert_eq!(viewer::load(&dir), None, "another token's user is not kept");
+        keep_viewer(&dir, Some("Bo-Example"), "t2", at);
+        v.login = Some("Bo-Example".into());
+        clear_viewer_for_token(&dir, &mut v, Some("t3"));
+        assert_eq!(v.login, None, "config reload clears the old login");
+        assert_eq!(viewer::load(&dir), None, "config reload clears the file");
+        viewer::keep(&dir, "Legacy-Example", at).unwrap();
+        clear_viewer_for_token(&dir, &mut v, None);
+        assert_eq!(
+            viewer::load(&dir),
+            None,
+            "missing token clears legacy files"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
