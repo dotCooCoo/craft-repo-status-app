@@ -220,6 +220,11 @@ fn main() {
     } else {
         args
     };
+    let repos = if people_only.is_some() || states_only.is_some() {
+        pr_core::Config::load().unwrap_or_default().watched(&repos)
+    } else {
+        repos
+    };
     if states_only.is_some() {
         let source = roster_source.unwrap_or_else(|| cfg.people.roster.clone());
         states_offline(&repos, &cfg, &source);
@@ -237,6 +242,18 @@ fn main() {
         people(&gh, &repos, &cfg, &source);
         return;
     }
+    fetch_stats(&gh, &repos, &cfg, snapshot_path, parity);
+}
+
+/// Fetches `repos`, prints the table and writes the snapshot to
+/// `snapshot_path`; `parity` also reads each repo's parity numbers.
+fn fetch_stats(
+    gh: &GitHub,
+    repos: &[String],
+    cfg: &Config,
+    snapshot_path: Option<String>,
+    parity: bool,
+) {
     let now = Utc::now();
     let shared = SharedCache::default_location().unwrap();
     let mut snap = Snapshot {
@@ -249,8 +266,8 @@ fn main() {
         "repo", "oPR", "oIss", "c4h", "p4h", "m4h", "i4h", "commits", "ppl", "issues", "prs", "build", "since", "bld dl",
         "total dl", "urg", "crit"
     );
-    for repo in &repos {
-        let entry = fetch_entry(&gh, &shared, repo, now, parity, &mut snap);
+    for repo in repos {
+        let entry = fetch_entry(gh, &shared, repo, now, parity, &mut snap);
         snap.repos.push(entry);
     }
     snap.last_full_refresh_at = Some(Utc::now());

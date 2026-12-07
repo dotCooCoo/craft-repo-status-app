@@ -454,3 +454,11 @@ td.empty { text-align: center; position: static; white-space: normal; }
 #mine-table th:nth-child(3), #mine-table th:nth-child(7) { text-align: left; }
 .mine-title { display: inline-block; max-width: 420px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .flag-note { margin-left: 4px; }
+
+/* The People search and the repo sections of Group by repo. */
+.people-bar input[type="search"] { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; width: 170px; }
+.people-bar input[type="search"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+#people-matches:empty { display: none; }
+.people-table > tbody > tr.repo-group > td { background: var(--surface); font-weight: 600; }
+.group-name { display: inline-flex; align-items: center; gap: 6px; }
+.group-count { margin-left: 8px; color: var(--muted); font-weight: 400; font-size: 11px; }

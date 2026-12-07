@@ -14,6 +14,8 @@ import {
   RANK_MODES, RANK_COLUMNS, TYPES, PRODUCT, rankRows, nextRankSort, rankSortFor, linesText, guessTip, batchText,
   BATCH_TIP, UNVERIFIED_TIP, DIRECT_MISSING_TIP, RELEASE_TIP, TIME_NOTE, workLead, repoFigures, prRefs,
   MINE_COLUMNS, heldTip, mineRows, mineValue, myLogin, nextMineSort, replyTip, waitsText,
+  searchWords, matchesSearch, personSearchFields, personMatches, matchText, peopleGroups, groupTotals, GROUP_TOTALS_TIP,
+  rankRowsOf, rankTotal, RANK_TOTALS_TIP,
 } from './model.ts';
 import type {
   Column, Config, Meta, ParityField, RepoEntry, RepoStats, SettingField, Settings, Snapshot, Sort, Value,
@@ -68,6 +70,12 @@ interface State {
   mineSort: Sort;
   /** My PRs shows only those whose blocker is on you or that wait for your reply. */
   mineNeedsOnly: boolean;
+  /** The People tab's search, as typed; not kept across launches. */
+  peopleQuery: string;
+  /** The People tab shows one section per repo. */
+  peopleGroup: boolean;
+  /** The repo sections collapsed in the grouped People tab. */
+  groupClosed: Set<string>;
 }
 
 /** The view a tab button, a shortcut or the saved view names; the Repos table for anything else. */
@@ -296,6 +304,9 @@ export function start(api: Api, prRoute?: Route): () => void {
     repoOpen: new Set(),
     mineSort: load<Sort>('mineSort', { key: 'blocker', dir: 'asc' }),
     mineNeedsOnly: load('mineNeedsOnly', false),
+    peopleQuery: '',
+    peopleGroup: load('peopleGroup', false),
+    groupClosed: new Set(load<string[]>('groupClosed', [])),
   };
 
   /** A Breadth or Ready cell shows the percentage, or a dash whose tooltip
@@ -727,6 +738,45 @@ export function start(api: Api, prRoute?: Route): () => void {
   let peoplePickerRepos: string | null = null;
   /** Set when the People tab has to be drawn again at the next render. */
   let peopleRedraw = true;
+  let peopleScopeKey: string | undefined;
+  let peopleRequest = 0;
+  let peopleLoading = false;
+
+  function refreshPeopleScope(force = false): void {
+    if (state.hiddenKinds.length && !state.snap) return;
+    const repos = state.hiddenKinds.length ? shownRepos(state.snap!).map((r) => r.repo) : undefined;
+    const key = repos ? JSON.stringify(repos.map((r) => r.toLowerCase())) : '*';
+    if (!force && key === peopleScopeKey) return;
+    const changed = key !== peopleScopeKey;
+    peopleLoading = repos !== undefined || peopleScopeKey !== undefined;
+    peopleScopeKey = key;
+    const request = ++peopleRequest;
+    if (changed) {
+      state.people = null;
+      personDetails.clear();
+      repoDetails.clear();
+      generation += 1;
+      renderPeopleBadge();
+      mineRedraw = true;
+      redrawPeople();
+    }
+    api.invoke<PeopleView | null>('get_people', repos ? { repos } : {})
+      .then((v) => {
+        if (request !== peopleRequest) return;
+        state.people = v;
+        peopleLoading = false;
+        newPeopleView();
+        renderPeopleBadge();
+        mineRedraw = true;
+        redrawPeople();
+      })
+      .catch((e: unknown) => {
+        console.warn(e);
+        if (request !== peopleRequest) return;
+        peopleLoading = false;
+        redrawPeople();
+      });
+  }
 
   /** Draws the People tab again, and the open carets of the Repos table. */
   function redrawPeople(): void {
@@ -773,25 +823,28 @@ export function start(api: Api, prRoute?: Route): () => void {
       ' ', stateChip(i.work));
   }
 
-  /** A person's first cell: the caret that opens their repos, their login and their name. */
-  function personCell(p: PersonRow, open: boolean): HTMLTableCellElement {
+  /** A person's first cell: the caret that opens their repos, or in repo section `group` their detail there, their login and their name. */
+  function personCell(p: PersonRow, open: boolean, group: string): HTMLTableCellElement {
+    const openKey = group ? `${group}|${p.key}` : p.key;
+    const what = group ? `${p.login}’s detail in ${shortName(group)}` : `${p.login} by repo`;
     return el('td', { class: 'person' },
       el('button', {
         class: 'caret',
         'aria-expanded': String(open),
-        'aria-label': `${open ? 'Hide' : 'Show'} ${p.login} by repo`,
-        dataset: { focus: `caret:${p.key}` },
-        onclick: () => togglePerson(p.key),
+        'aria-label': `${open ? 'Hide' : 'Show'} ${what}`,
+        dataset: { focus: `caret:${openKey}` },
+        onclick: () => togglePerson(openKey),
       }, open ? '▾' : '▸'),
       link(p.login, `https://github.com/${p.login}`, 'who'),
       p.name ? el('span', { class: 'name', title: p.name }, p.name) : null);
   }
 
-  function personRow(f: PersonFigures, p: PersonRow, open: boolean, repo = ''): HTMLTableRowElement {
+  /** A person's row, or with `repo` one of the per-repo rows under it. `group` is the repo section a grouped row is in. */
+  function personRow(f: PersonFigures, p: PersonRow, open: boolean, repo = '', group = ''): HTMLTableRowElement {
     const entry = state.snap?.repos.find((e) => e.repo === repo);
     const first = repo
       ? el('td', { class: 'person' }, appIcon(entry ?? { repo }), ' ', shortName(repo))
-      : personCell(p, open);
+      : personCell(p, open, group);
     const others = Object.entries(f.onOthers).map(([role, n]) => `${ROLE_LABELS[role as keyof typeof ROLE_LABELS]} ${n}`).join(', ');
     const plain = (n: number) => el('span', { class: n ? '' : 'zero' }, num(n));
     const cells: Node[] = [
@@ -808,7 +861,7 @@ export function start(api: Api, prRoute?: Route): () => void {
       el('span', { title: f.awaitingFirst ? `${f.awaitingFirst} awaiting a first response` : null }, durationText(f.responseToThem), f.awaitingFirst ? el('span', { class: 'old' }, ` · ${f.awaitingFirst} waiting`) : null),
       plain(f.reviews),
     ];
-    return el('tr', { class: repo ? 'sub' : 'person-row', dataset: { key: p.key, repo } }, first, ...cells.map((c) => el('td', {}, c)));
+    return el('tr', { class: repo ? 'sub' : 'person-row', dataset: { key: p.key, repo, group } }, first, ...cells.map((c) => el('td', {}, c)));
   }
 
   /** The detail under an open person: open work by state with time in state, work waiting on them, holds, responses, reviews given and flow, in `repo` ('' for every repo). */
@@ -906,7 +959,10 @@ export function start(api: Api, prRoute?: Route): () => void {
 
   /** `key`'s tables in `window`, in `repo` alone when it is not ''. */
   const personDetailOf = (key: string, window: string, repo: string) =>
-    ask<PersonDetail>(personDetails, 'person_detail', `${key}|${window}|${repo}`, { login: key, window, ...(repo ? { repo } : {}) });
+    ask<PersonDetail>(personDetails, 'person_detail', `${key}|${window}|${repo}`, {
+      login: key, window, ...(repo ? { repo } : {}),
+      ...(state.hiddenKinds.length && state.snap ? { repos: shownRepos(state.snap).map((r) => r.repo) } : {}),
+    });
   const repoDetailOf = (repo: string, window: string) =>
     ask<RepoPeople>(repoDetails, 'repo_detail', `${repo}|${window}`, { repo, window });
 
@@ -981,16 +1037,16 @@ export function start(api: Api, prRoute?: Route): () => void {
   /** An unverified marker for a count from a batch-branch repository. */
   const unverified = (on: boolean) => (on ? el('span', { class: 'unverified', title: UNVERIFIED_TIP }, '*') : null);
 
-  /** The person cell of a ranking row: a caret that opens where their work went when `focusPrefix` is set, their login and name. */
-  function rankPerson(row: RankRow, open: boolean, focusPrefix: string): HTMLElement {
+  /** The person cell of a ranking row: a caret that opens where their work went when `focusPrefix` is set, their login and name. `openKey` names the caret in `state.rankOpen`. */
+  function rankPerson(row: RankRow, open: boolean, focusPrefix: string, openKey: string): HTMLElement {
     let caret: HTMLElement | null = null;
     if (focusPrefix) {
       caret = el('button', {
         class: 'caret', 'aria-expanded': String(open), 'aria-label': `${open ? 'Hide' : 'Show'} where ${row.login}’s work went`,
-        dataset: { focus: `${focusPrefix}:${row.key}` },
+        dataset: { focus: `${focusPrefix}:${openKey}` },
         onclick: () => {
-          if (state.rankOpen.has(row.key)) state.rankOpen.delete(row.key);
-          else state.rankOpen.add(row.key);
+          if (state.rankOpen.has(openKey)) state.rankOpen.delete(openKey);
+          else state.rankOpen.add(openKey);
           redrawPeople();
         },
       }, open ? '▾' : '▸');
@@ -1000,10 +1056,10 @@ export function start(api: Api, prRoute?: Route): () => void {
       row.name ? el('span', { class: 'name', title: row.name }, row.name) : null);
   }
 
-  /** The cell of ranking column `c` for a person with figures `r`. */
-  function rankCell(c: RankColumn, row: RankRow, r: Rank, open: boolean, focusPrefix: string): Node {
+  /** The cell of ranking column `c` for a person with figures `r`. `openKey` names the caret in `state.rankOpen`. */
+  function rankCell(c: RankColumn, row: RankRow, r: Rank, open: boolean, focusPrefix: string, openKey = row.key): Node {
     switch (c.key) {
-      case 'person': return rankPerson(row, open, focusPrefix);
+      case 'person': return rankPerson(row, open, focusPrefix, openKey);
       case 'merged': return el('span', {}, plainCount(r.merged), unverified(r.unverified && r.merged > 0));
       case 'landed': return el('span', {}, plainCount(r.landed), unverified(r.unverified && r.landed > 0));
       case 'lines': return rankLines(r);
@@ -1017,12 +1073,45 @@ export function start(api: Api, prRoute?: Route): () => void {
     }
   }
 
-  /** The Rankings view: one row per person in the selected ranking and window, sortable, with a caret that opens where their work went. */
-  function renderRankings(v: PeopleView): void {
+  /** The repos `key` has figures in for the People window, which the search reads. */
+  function searchRepos(v: PeopleView, key: string, repos: readonly string[]): string[] {
+    const p = v.people.find((x) => x.key === key);
+    return p ? personRepos(v, p, state.peopleWindow, repos) : [];
+  }
+
+  function toggleGroup(repo: string): void {
+    if (state.groupClosed.has(repo)) state.groupClosed.delete(repo); else state.groupClosed.add(repo);
+    save('groupClosed', [...state.groupClosed]);
+    redrawPeople();
+  }
+
+  /** A repo section's header row: a caret that collapses it, the repo, how many people it lists, and `cells` for the other columns. */
+  function sectionRow(repo: string, count: number | null, closed: boolean, cells: string[], title: string): HTMLTableRowElement {
+    const entry = state.snap?.repos.find((e) => e.repo === repo);
+    const noun = count === 1 ? 'person' : 'people';
+    const counted = count === null ? 'loading…' : `${num(count)} ${noun}`;
+    const first = el('td', {},
+      el('button', {
+        class: 'caret', 'aria-expanded': String(!closed), 'aria-label': `${closed ? 'Show' : 'Hide'} the people of ${shortName(repo)}`,
+        dataset: { focus: `group:${repo}` }, onclick: () => toggleGroup(repo),
+      }, closed ? '▸' : '▾'),
+      el('span', { class: 'group-name' }, appIcon(entry ?? { repo }), shortName(repo)),
+      el('span', { class: 'group-count' }, counted));
+    return el('tr', { class: 'repo-group', dataset: { group: repo }, title }, first, ...cells.map((c) => el('td', {}, c)));
+  }
+
+  /** The row under a table when nobody is listed. */
+  const noneRow = (span: number, text: string) => el('tr', {}, el('td', { colspan: span, class: 'empty' }, text));
+  const noMatch = () => `Nobody matches “${state.peopleQuery.trim()}”.`;
+
+  /** The Rankings view: one row per person in the selected ranking and window, sortable, with a caret that opens where their work went.
+   * Grouped, it shows one section per repo with each person's figures in that repo. Returns how many people it shows and lists in all,
+   * and whether a repo's people are still being asked for. */
+  function renderRankings(v: PeopleView, repos: readonly string[]): [number, number, boolean] {
     const mode = state.rankMode;
     const sort = rankSortFor(state.rankSort, mode);
     const cols = RANK_COLUMNS[mode];
-    const rows = rankRows(v, state.peopleWindow, mode, sort);
+    const words = searchWords(state.peopleQuery);
     const release = state.peopleWindow === 'release';
     const head = el('tr', { class: 'cols' }, cols.map((c) => {
       const sorted = sort.key === c.key;
@@ -1033,12 +1122,16 @@ export function start(api: Api, prRoute?: Route): () => void {
       }, c.label);
     }));
     const body = el('tbody');
-    for (const { row, rank } of rows) {
-      const open = state.rankOpen.has(row.key);
-      body.append(el('tr', { class: 'rank-row', dataset: { key: row.key } }, cols.map((c) => el('td', {}, rankCell(c, row, rank, open, 'rank-caret')))));
-      if (open) body.append(el('tr', { class: 'detail', dataset: { key: row.key } }, el('td', { colspan: cols.length }, personTables(row.key))));
-    }
-    if (!rows.length) body.append(el('tr', {}, el('td', { colspan: cols.length, class: 'empty' }, 'Nobody has anything in this ranking in this window.')));
+    const addRow = ({ row, rank }: { row: RankRow; rank: Rank }, group: string) => {
+      const openKey = group ? `${group}|${row.key}` : row.key;
+      const open = state.rankOpen.has(openKey);
+      body.append(el('tr', { class: 'rank-row', dataset: { key: row.key, group } }, cols.map((c) => el('td', {}, rankCell(c, row, rank, open, 'rank-caret', openKey)))));
+      if (open) body.append(el('tr', { class: 'detail', dataset: { key: row.key, group } }, el('td', { colspan: cols.length }, personTables(row.key, group))));
+    };
+    const draw: RankDraw = { v, repos, words, mode, sort, body, addRow, shown: new Set(), listed: new Set(), pending: false };
+    if (state.peopleGroup) groupedRankRows(draw);
+    else flatRankRows(draw);
+    if (!body.childElementCount) body.append(noneRow(cols.length, rankEmptyText(words, draw.pending)));
     const notes: Node[] = [];
     const co = Object.entries(v.co_unlinked?.[state.peopleWindow] ?? {});
     if (co.length) {
@@ -1047,6 +1140,73 @@ export function start(api: Api, prRoute?: Route): () => void {
     }
     if (v.unlinked?.length) notes.push(el('p', { class: 'muted small', id: 'rank-unlinked' }, `Not linked to a GitHub account: ${v.unlinked.join(', ')}.`));
     $('people-main').replaceChildren(el('table', { class: 'people-table', id: 'rank-table' }, el('thead', {}, head), body), ...notes);
+    return [draw.shown.size, draw.listed.size, draw.pending];
+  }
+
+  /** What drawing the Rankings rows reads, and what it counts: who it shows and lists, and whether a repo's people are still being asked for. */
+  interface RankDraw {
+    v: PeopleView;
+    repos: readonly string[];
+    words: readonly string[];
+    mode: RankMode;
+    sort: Sort;
+    body: HTMLElement;
+    addRow: (r: { row: RankRow; rank: Rank }, group: string) => void;
+    shown: Set<string>;
+    listed: Set<string>;
+    pending: boolean;
+  }
+
+  /** The grouped Rankings rows: one section per repo with each person's figures in that repo. */
+  function groupedRankRows(d: RankDraw): void {
+    const cols = RANK_COLUMNS[d.mode];
+    for (const repo of d.repos) {
+      const rp = repoDetailOf(repo, state.peopleWindow);
+      if (rp === undefined) {
+        d.pending = true;
+        d.body.append(sectionRow(repo, null, state.groupClosed.has(repo), cols.slice(1).map(() => ''), 'Loading this repo’s people'));
+      } else {
+        rankSection(d, repo, rp ? rankRowsOf(rp.people, rp.window, d.mode, d.sort) : []);
+      }
+    }
+  }
+
+  /** One repo's section of the grouped Rankings: its header with the totals and, while it is open, the rows of the people in `all` that the search matches. */
+  function rankSection(d: RankDraw, repo: string, all: readonly { row: RankRow; rank: Rank }[]): void {
+    for (const { row } of all) d.listed.add(row.key);
+    const rows = all.filter(({ row }) => matchesSearch(d.words, personSearchFields(d.v, row, [repo])));
+    if (!rows.length) return;
+    for (const { row } of rows) d.shown.add(row.key);
+    const closed = state.groupClosed.has(repo);
+    const cols = RANK_COLUMNS[d.mode];
+    d.body.append(sectionRow(repo, rows.length, closed, cols.slice(1).map((c) => rankTotal(rows, c.key)), RANK_TOTALS_TIP));
+    if (!closed) for (const r of rows) d.addRow(r, repo);
+  }
+
+  /** The Rankings rows without groups. */
+  function flatRankRows(d: RankDraw): void {
+    const all = rankRows(d.v, state.peopleWindow, d.mode, d.sort);
+    for (const { row } of all) d.listed.add(row.key);
+    // A repo matches the people its section lists when grouped: the ones
+    // with figures for this ranking in its `repo_detail`, which is read the
+    // first time a person's names leave a word unmatched.
+    let members: Map<string, Set<string>> | null = null;
+    const rankRepos = (key: string): string[] => {
+      members ??= new Map(d.repos.map((repo) => {
+        const rp = repoDetailOf(repo, state.peopleWindow);
+        if (rp === undefined) d.pending = true;
+        return [repo, new Set(rp ? rankRowsOf(rp.people, rp.window, d.mode, d.sort).map(({ row }) => row.key) : [])];
+      }));
+      return d.repos.filter((repo) => members!.get(repo)!.has(key));
+    };
+    const rows = all.filter(({ row }) => personMatches(d.v, row, d.words, () => rankRepos(row.key)));
+    for (const r of rows) { d.shown.add(r.row.key); d.addRow(r, ''); }
+  }
+
+  /** The line under an empty Rankings table. */
+  function rankEmptyText(words: readonly string[], pending: boolean): string {
+    if (!words.length) return 'Nobody has anything in this ranking in this window.';
+    return pending ? 'Looking up each repo’s people…' : noMatch();
   }
 
   /** Fills the People tab's window and repo pickers; returns the configured repos. */
@@ -1054,7 +1214,7 @@ export function start(api: Api, prRoute?: Route): () => void {
     const win = $<HTMLSelectElement>('people-window');
     if (!win.options.length) win.append(...WINDOWS.map((w) => el('option', { value: w.id }, w.label)));
     if (win.value !== state.peopleWindow) win.value = state.peopleWindow;
-    const repos = snap.repos.map((r) => r.repo);
+    const repos = shownRepos(snap).map((r) => r.repo);
     const sel = $<HTMLSelectElement>('people-repo');
     if (repos.join('\n') !== peoplePickerRepos) {
       sel.replaceChildren(el('option', { value: '' }, 'All repositories'), ...repos.map((r) => el('option', { value: r }, shortName(r))));
@@ -1090,33 +1250,41 @@ export function start(api: Api, prRoute?: Route): () => void {
       ? '? marks a type set by a fallback rule, * an unverified count. Hover a header for what it counts.'
       : 'Dotted states were read from comment text, not from GitHub fields; ? marks low confidence. Hover a state for its rule and sentence.';
     hint.title = hint.textContent;
+    $<HTMLInputElement>('people-group').checked = state.peopleGroup;
+    const search = $<HTMLInputElement>('people-search');
+    if (search.value !== state.peopleQuery) search.value = state.peopleQuery;
   }
 
   function renderPeople(snap: Snapshot): void {
     const repos = peoplePickers(snap);
     peopleModeControls(state.peopleMode);
+    const words = searchWords(state.peopleQuery);
+    const matches = $('people-matches');
     const v = state.people;
     const cached = $('people-cached');
     cached.textContent = cachedText(v);
     cached.title = cached.textContent;
     const focused = (document.activeElement as HTMLElement | null)?.dataset?.focus;
     if (!v) {
-      $('people-main').replaceChildren(el('p', { class: 'empty' }, NO_RECORDS));
+      matches.textContent = '';
+      $('people-main').replaceChildren(el('p', { class: 'empty' }, peopleLoading ? 'Loading people…' : NO_RECORDS));
       return;
     }
     if (state.peopleMode === 'rankings') {
-      renderRankings(v);
+      const [shown, listed, pending] = renderRankings(v, repos);
+      // A repo still being asked for can add matches, so the count waits for it.
+      matches.textContent = pending ? '' : matchText(shown, listed, words);
       refocus('#people-main', focused);
     } else {
-      renderPeopleTable(v, repos);
+      matches.textContent = renderPeopleTable(v, repos, words);
       refocus('#people-table', focused);
     }
   }
 
-  /** The People tab's work table: one row per person in the window and repo, sortable, with a caret that opens their repos and detail. */
-  function renderPeopleTable(v: PeopleView, repos: readonly string[]): void {
+  /** The People tab's work table: one row per person in the window and repo, sortable, with a caret that opens their repos and detail.
+   * Grouped, it shows one section per repo. Returns how many people match `words`, as the line by the search shows it. */
+  function renderPeopleTable(v: PeopleView, repos: readonly string[], words: readonly string[]): string {
     const now = Date.now();
-    const rows = peopleRows(v, state.peopleWindow, state.peopleRepo, state.peopleSort);
     const head = el('tr', { class: 'cols' }, PEOPLE_COLUMNS.map((c) => {
       const sorted = state.peopleSort.key === c.key;
       return el('th', {
@@ -1126,6 +1294,42 @@ export function start(api: Api, prRoute?: Route): () => void {
       }, c.label);
     }));
     const body = el('tbody');
+    const text = state.peopleGroup ? groupedPeopleRows(v, repos, words, body, now) : flatPeopleRows(v, repos, words, body, now);
+    if (!body.childElementCount) body.append(noneRow(PEOPLE_COLUMNS.length, words.length ? noMatch() : 'Nobody has open work or activity here in this window.'));
+    $('people-main').replaceChildren(el('table', { class: 'people-table', id: 'people-table' }, el('thead', {}, head), body));
+    return text;
+  }
+
+  /** The grouped People rows in `body`: one section per repo with each person's figures in that repo. Returns the match line. */
+  function groupedPeopleRows(v: PeopleView, repos: readonly string[], words: readonly string[], body: HTMLElement, now: number): string {
+    const shownRepos = state.peopleRepo ? [state.peopleRepo] : repos;
+    const groups = peopleGroups(v, state.peopleWindow, shownRepos, state.peopleSort,
+      (p, repo) => matchesSearch(words, personSearchFields(v, p, [repo])));
+    const listed = words.length ? new Set(peopleGroups(v, state.peopleWindow, shownRepos, state.peopleSort).flatMap((g) => g.rows.map((f) => f.key))) : null;
+    const shown = new Set(groups.flatMap((g) => g.rows.map((f) => f.key)));
+    for (const g of groups) {
+      const closed = state.groupClosed.has(g.repo);
+      const totals = groupTotals(g.rows);
+      body.append(sectionRow(g.repo, g.rows.length, closed, PEOPLE_COLUMNS.slice(1).map((c) => {
+        const n = totals[c.key];
+        return n === undefined ? '' : num(n);
+      }), GROUP_TOTALS_TIP));
+      if (closed) continue;
+      for (const f of g.rows) {
+        const p = v.people.find((x) => x.key === f.key)!;
+        const open = state.peopleOpen.has(`${g.repo}|${f.key}`);
+        body.append(personRow(f, p, open, '', g.repo));
+        if (open) body.append(el('tr', { class: 'detail', dataset: { key: p.key, group: g.repo } }, el('td', { colspan: PEOPLE_COLUMNS.length }, personDetail(v, p, f, now, g.repo))));
+      }
+    }
+    return matchText(shown.size, (listed ?? shown).size, words);
+  }
+
+  /** The People rows in `body` without groups, each open person followed by their repos and detail. Returns the match line. */
+  function flatPeopleRows(v: PeopleView, repos: readonly string[], words: readonly string[], body: HTMLElement, now: number): string {
+    const shownRepos = state.peopleRepo ? [state.peopleRepo] : repos;
+    const all = peopleRows(v, state.peopleWindow, state.peopleRepo, state.peopleSort);
+    const rows = all.filter((f) => personMatches(v, f, words, () => searchRepos(v, f.key, shownRepos)));
     for (const f of rows) {
       const p = v.people.find((x) => x.key === f.key)!;
       const open = state.peopleOpen.has(f.key);
@@ -1136,8 +1340,7 @@ export function start(api: Api, prRoute?: Route): () => void {
       }
       body.append(el('tr', { class: 'detail', dataset: { key: p.key } }, el('td', { colspan: PEOPLE_COLUMNS.length }, personDetail(v, p, f, now, state.peopleRepo))));
     }
-    if (!rows.length) body.append(el('tr', {}, el('td', { colspan: PEOPLE_COLUMNS.length, class: 'empty' }, 'Nobody has open work or activity here in this window.')));
-    $('people-main').replaceChildren(el('table', { class: 'people-table', id: 'people-table' }, el('thead', {}, head), body));
+    return matchText(rows.length, all.length, words);
   }
 
   /** The People tab's record age: "Pull requests as of 10:05 (3h ago)", in
@@ -1168,7 +1371,7 @@ export function start(api: Api, prRoute?: Route): () => void {
     const shown = pane.hidden;
     pane.hidden = false;
     renderPeopleAge(snap);
-    if (shown || peopleRedraw || snap.repos.map((r) => r.repo).join('\n') !== peoplePickerRepos) {
+    if (shown || peopleRedraw || shownRepos(snap).map((r) => r.repo).join('\n') !== peoplePickerRepos) {
       peopleRedraw = false;
       renderPeople(snap);
     }
@@ -1759,6 +1962,7 @@ export function start(api: Api, prRoute?: Route): () => void {
       save('hiddenKinds', state.hiddenKinds);
       renderKinds();
       prs.setHiddenKinds(state.hiddenKinds);
+      refreshPeopleScope();
       render();
     },
   }, k.label));
@@ -1819,7 +2023,44 @@ export function start(api: Api, prRoute?: Route): () => void {
     mineRedraw = true;
     render();
   });
+  $('people-group').addEventListener('change', (e) => {
+    state.peopleGroup = (e.target as HTMLInputElement).checked;
+    save('peopleGroup', state.peopleGroup);
+    redrawPeople();
+  });
+  $('people-search').addEventListener('input', (e) => {
+    state.peopleQuery = (e.target as HTMLInputElement).value;
+    $('people-main').scrollTop = 0;
+    redrawPeople();
+  });
+  // In the People tab, Esc clears the search and then leaves its box before
+  // the shortcut handler below hides the window; ⌘F moves to the box. This
+  // listener is added first, so it sees each key first.
+  document.addEventListener('keydown', (e) => {
+    if (state.view !== 'people') return;
+    const search = $<HTMLInputElement>('people-search');
+    if (e.key === 'Escape' && (state.peopleQuery || document.activeElement === search)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (state.peopleQuery) {
+        state.peopleQuery = '';
+        search.value = '';
+        redrawPeople();
+      } else search.blur();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      search.focus();
+      search.select();
+    }
+  });
   api.listen<PeopleView>('craft:people', (v) => {
+    if (state.hiddenKinds.length) {
+      refreshPeopleScope(true);
+      return;
+    }
+    peopleScopeKey = '*';
+    peopleRequest += 1;
+    peopleLoading = false;
     state.people = v;
     // The carets' tables come from the same records: open ones ask again.
     newPeopleView();
@@ -1827,14 +2068,7 @@ export function start(api: Api, prRoute?: Route): () => void {
     mineRedraw = true;
     redrawPeople();
   });
-  api.invoke<PeopleView | null>('get_people').then((v) => {
-    // A view the event sent first is as new; the browser build answers null.
-    if (!v || state.people) return;
-    state.people = v;
-    renderPeopleBadge();
-    mineRedraw = true;
-    redrawPeople();
-  }).catch((e: unknown) => console.warn(e));
+  refreshPeopleScope();
   document.addEventListener('keydown', (e) => {
     const mod = e.metaKey || e.ctrlKey;
     if (state.view === 'prs' && prs.key(e)) e.preventDefault();
@@ -1866,6 +2100,7 @@ export function start(api: Api, prRoute?: Route): () => void {
   api.listen<Snapshot>('craft:snapshot', (s) => {
     const prev = new Map((state.snap?.repos ?? []).map((e) => [e.repo, e] as const));
     state.snap = s;
+    refreshPeopleScope();
     render('data');
     flashChanges(prev, s);
   });
@@ -1882,6 +2117,7 @@ export function start(api: Api, prRoute?: Route): () => void {
       // after every change, so anything newer in this reply follows as an event.
       if (!state.snap) {
         state.snap = initial;
+        refreshPeopleScope();
         render('data');
       }
     } catch (e) {
