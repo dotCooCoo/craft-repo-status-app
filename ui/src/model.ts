@@ -352,6 +352,8 @@ export interface RepoEntry {
   checked_at?: Time | null;
   last_attempt_at?: Time | null;
   error?: string | null;
+  /** The poller added the row: the token's user has an open pull request there (absent from older builds). */
+  auto?: boolean;
   inaccessible?: boolean;
   /** The parity numbers; null (or absent, from an older build) until read. */
   parity?: Parity | null;

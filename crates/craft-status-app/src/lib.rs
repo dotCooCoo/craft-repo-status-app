@@ -55,6 +55,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use pr::PrReview;
 
+mod added;
 mod pr;
 mod shrink;
 
@@ -1291,8 +1292,10 @@ fn spawn_poller(app: AppHandle, rx: mpsc::Receiver<Wake>) {
         .spawn(move || {
             let mut pacing = Pacing::default();
             let mut last_manual: Option<DateTime<Utc>> = None;
+            let mut found = added::Found::default();
             loop {
                 reload_config_if_changed(&app, false);
+                added::discover(&app, &mut pacing, &mut found);
                 step(&app, &mut pacing);
                 // Staleness changes with the clock alone.
                 update_tray(&app);
@@ -2176,6 +2179,8 @@ pub fn run() {
             hide_window,
             log,
             quit,
+            added::keep_repo,
+            added::hide_repo,
             pr::get_pr_overview,
             pr::get_pr_repo,
             pr::get_pr_queue,
