@@ -343,17 +343,20 @@ impl Snapshot {
     }
 
     /// Queue `repo` to be fetched on its own, ahead of the schedule. False if
-    /// it isn't configured, or is already queued or being fetched. Names
-    /// match in any letter case, as in [`Snapshot::entry`].
+    /// it isn't configured, or is already queued or being fetched. The name
+    /// matches in either letter case, as in [`Snapshot::entry`], and is
+    /// queued as the snapshot spells it.
     pub fn request(&mut self, repo: &str) -> bool {
-        let same = |r: &str| r.eq_ignore_ascii_case(repo);
-        let known = self.entry(repo).is_some();
+        let Some(repo) = self.entry(repo).map(|e| e.repo.clone()) else {
+            return false;
+        };
+        let same = |r: &str| r.eq_ignore_ascii_case(&repo);
         let pending =
             self.fetching.as_deref().is_some_and(same) || self.requested.iter().any(|r| same(r));
-        if !known || pending {
+        if pending {
             return false;
         }
-        self.requested.push(repo.to_string());
+        self.requested.push(repo);
         true
     }
 
@@ -744,6 +747,17 @@ mod tests {
         let back: Snapshot =
             serde_json::from_str(r#"{"repos": [{"repo": "o/z", "auto": true}]}"#).unwrap();
         assert!(back.repos[0].auto, "restored from the cache");
+    }
+
+    #[test]
+    fn a_hand_refresh_matches_the_cached_spelling_in_either_letter_case() {
+        let mut s = Snapshot::default();
+        s.sync_repos(&["o/alpha".into()]);
+        assert!(s.request("O/Alpha"));
+        assert!(!s.request("o/ALPHA"), "already queued");
+        assert_eq!(s.take_requested().as_deref(), Some("o/alpha"));
+        s.fetching = Some("o/alpha".into());
+        assert!(!s.request("O/ALPHA"), "being fetched");
     }
 
     #[test]
