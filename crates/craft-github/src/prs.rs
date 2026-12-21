@@ -365,7 +365,8 @@ impl<'a> Pass<'a> {
     /// page size: `page_size`, or the largest of [`PAGE_SIZES`]. The caller
     /// has counted the request. When GitHub could not finish the query
     /// ([`Error::is_overload`]) the page is asked for again with the next
-    /// smaller size, and `page_size` keeps the smaller size for later pages;
+    /// smaller size. The changed list also retries when the response body ends early.
+    /// `page_size` keeps the smaller size for later pages;
     /// with `capped`, only while the call has requests left. `ok` counts the
     /// pages read at a smaller size, and after [`GROW_AFTER`] of them
     /// `page_size` moves to the next larger size. A request that got no
@@ -396,7 +397,10 @@ impl<'a> Pass<'a> {
                     }
                     return Ok(v);
                 }
-                Err(e) if e.is_overload() && size + 1 < PAGE_SIZES.len() => {
+                Err(e)
+                    if size + 1 < PAGE_SIZES.len()
+                        && (e.is_overload() || !capped && response_ended_early(&e)) =>
+                {
                     size += 1;
                     *page_size = Some(PAGE_SIZES[size]);
                     *ok = 0;
@@ -1686,6 +1690,27 @@ fragment R on PullRequest {
       ... on ReopenedEvent { id createdAt actor { __typename login } } } }
 }
 "#;
+
+/// A successful HTTP response can end before the GraphQL body is complete.
+fn response_ended_early(error: &Error) -> bool {
+    let Error::Network(error) = error else {
+        return false;
+    };
+    if error.is_timeout() {
+        return false;
+    }
+    if error.is_body() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(json) = cause.downcast_ref::<serde_json::Error>() {
+            return json.is_eof();
+        }
+        source = cause.source();
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -3157,6 +3182,26 @@ mod tests {
         // that, 5 minutes in the app.
         assert!(took < Duration::from_millis(3_000), "{took:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_changed_list_retries_at_a_smaller_page() {
+        let now = t("2026-10-17T12:00:00Z");
+        let truncated = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":".to_string();
+        let (api, requests) = stub(vec![
+            truncated,
+            page(vec![node(9, "OPEN", "2026-10-16T00:00:00Z")], None, 3900),
+        ]);
+        let gh = GitHub::with_api("t", api).unwrap();
+        let p = pass(&gh, now);
+        let mut cache = PrCache::default();
+        p.changed("o/r", &mut cache, None).unwrap();
+        assert_eq!(cache.records[&9].number, 9);
+        assert_eq!(p.report().retries, 1);
+        for size in &PAGE_SIZES[..2] {
+            let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(request.contains(&format!("\"first\":{size}")), "{request}");
+        }
     }
 
     #[test]
